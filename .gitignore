@@ -1,5 +1,8 @@
 # Dependencies
 node_modules
+.venv
+.venv-overture
+.overture-deps
 .pnpm-store
 
 # Production build

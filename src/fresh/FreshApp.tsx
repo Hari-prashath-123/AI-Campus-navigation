@@ -1,0 +1,841 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import * as maplibregl from 'maplibre-gl';
+import type { GeoJSONSource, Map as LibreMap } from 'maplibre-gl';
+import workerUrl from 'maplibre-gl/dist/maplibre-gl-worker.mjs?worker&url';
+import 'maplibre-gl/dist/maplibre-gl.css';
+import { Building2, Crosshair, Layers, LocateFixed, Map as MapIcon, Navigation, Plus, Route, Settings2, X, MousePointer2, Pencil, Minus, Spline, Square, Eraser, Trash2 } from 'lucide-react';
+import { connectionError, distance, EMPTY_CAMPUS, findRoute, removeBuilding, type Campus, type NodeKind, type Point, type Position } from './model';
+import { copySelectedCampus } from './campus-copy';
+import { buildingBounds, transformBuilding, type Affine } from './building-transform';
+import { drawingPoints, type DrawingMode } from './drawing';
+import { corridorSnap } from './corridor-snap';
+import './fresh.css';
+
+maplibregl.setWorkerUrl(workerUrl);
+
+type Tool = 'select' | 'boundary' | 'road' | 'redraw-road' | 'erase-road' | 'campus-gate' | 'building' | 'redraw-building' | 'cut-building' | 'building-section' | 'floor-outline' | 'floor-add-part' | 'floor-cut' | 'redraw-element' | 'plan-anchor' | 'move-point' | 'waypoint' | 'building-entrance' | 'room-door' | 'destination' | 'connect' | 'room' | 'corridor' | 'wall' | 'stairs' | 'elevator' | 'ramp';
+interface FootprintCandidate { sourceId: string; name: string; height: number; heightEstimated: boolean; footprint: Position[]; geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon }
+interface PlaceResult { id: number; name: string; admin1?: string; country?: string; latitude: number; longitude: number }
+const id = () => crypto.randomUUID();
+const empty = (): Campus => ({ ...EMPTY_CAMPUS, buildings: [], floors: [], points: [], edges: [], elements: [] });
+const collection = (features: GeoJSON.Feature[] = []): GeoJSON.FeatureCollection => ({ type: 'FeatureCollection', features });
+const shape = (item: { footprint: Position[]; geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon }): GeoJSON.Polygon | GeoJSON.MultiPolygon => item.geometry || { type: 'Polygon', coordinates: [[...item.footprint, item.footprint[0]]] };
+
+export function FreshApp() {
+  const [data, setData] = useState<Campus>(empty);
+  const [revision, setRevision] = useState(0);
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [campusId, setCampusId] = useState('default');
+  const activeCampusId = useRef(campusId);
+  activeCampusId.current = campusId;
+  const [campuses, setCampuses] = useState<{ id: string; name: string }[]>([]);
+  const [campusName, setCampusName] = useState('');
+  const [selection, setSelection] = useState<string[]>([]);
+  const [showNearby, setShowNearby] = useState(true);
+  const [vegetation, setVegetation] = useState<GeoJSON.Feature[]>([]);
+  const [vegetationStatus, setVegetationStatus] = useState('');
+  const [buildingName, setBuildingName] = useState('');
+  const [sectionName, setSectionName] = useState('');
+  const [sectionHeight, setSectionHeight] = useState('12');
+  const [sectionFloors, setSectionFloors] = useState('');
+  const [editingVertices, setEditingVertices] = useState(false);
+  const [editingTransform, setEditingTransform] = useState(false);
+  const [editSectionId, setEditSectionId] = useState('');
+  const [elementName, setElementName] = useState('');
+  const [pointName, setPointName] = useState('');
+  const [entranceRole, setEntranceRole] = useState<'main' | 'side'>('main');
+  const [roadName, setRoadName] = useState('Campus road');
+  const [lookingRoads, setLookingRoads] = useState(false);
+  const [pendingPlan, setPendingPlan] = useState('');
+  const [floorName, setFloorName] = useState('Ground floor');
+  const [floorLevel, setFloorLevel] = useState('0');
+  const [selectedElementId, setSelectedElementId] = useState('');
+  const [selectedPointId, setSelectedPointId] = useState('');
+  const [selectedRoadId, setSelectedRoadId] = useState('');
+  const [editingPathVertices, setEditingPathVertices] = useState(false);
+  const [drawingMode, setDrawingMode] = useState<DrawingMode>('pencil');
+  const [dirty, setDirty] = useState(false);
+  const [candidates, setCandidates] = useState<FootprintCandidate[]>([]);
+  const [nearby, setNearby] = useState<FootprintCandidate[]>([]);
+  const [nearbyStatus, setNearbyStatus] = useState<'loading' | 'ready' | 'error' | 'zoom'>('loading');
+  const [selectedNearby, setSelectedNearby] = useState<FootprintCandidate | null>(null);
+  const [geometryText, setGeometryText] = useState('');
+  const [lookingUp, setLookingUp] = useState(false);
+  const [latitude, setLatitude] = useState('');
+  const [longitude, setLongitude] = useState('');
+  const [placeQuery, setPlaceQuery] = useState('');
+  const [places, setPlaces] = useState<PlaceResult[]>([]);
+  const [searchingPlaces, setSearchingPlaces] = useState(false);
+  const [buildingId, setBuildingId] = useState('');
+  const [floorId, setFloorId] = useState('');
+  const [start, setStart] = useState('');
+  const [end, setEnd] = useState('');
+  const [accessible, setAccessible] = useState(false);
+  const [route, setRoute] = useState<Point[] | null>(null);
+  useEffect(() => { setRoute(null); }, [data]);
+  const [error, setError] = useState('');
+  const [admin, setAdmin] = useState(false);
+  const [editorStep, setEditorStep] = useState<'campus' | 'boundary' | 'buildings' | 'roads' | 'entrances' | 'floors'>('campus');
+  const [tool, setTool] = useState<Tool>('select');
+  const [draft, setDraft] = useState<Position[]>([]);
+  const [firstPoint, setFirstPoint] = useState('');
+  const [view3d, setView3d] = useState(true);
+  const container = useRef<HTMLDivElement>(null);
+  const map = useRef<LibreMap | null>(null);
+  const [ready, setReady] = useState(false);
+  const centeredOnCampus = useRef(false);
+  const previousFloor = useRef('');
+  const state = useRef({ data, buildingId, floorId, tool, draft, firstPoint, loaded, nearby, admin, selectedPointId, pointName, entranceRole, drawingMode });
+  state.current = { data, buildingId, floorId, tool, draft, firstPoint, loaded, nearby, admin, selectedPointId, pointName, entranceRole, drawingMode };
+  const previewCell = useRef('');
+  const previewSequence = useRef(0);
+  const requestPreview = useRef<(m: LibreMap) => void>(() => {});
+  requestPreview.current = m => {
+    if (m.getZoom() < 14) { previewCell.current = ''; ++previewSequence.current; setNearby([]); setNearbyStatus('zoom'); return; }
+    const center = m.getCenter();
+    const key = `${Math.round(center.lng / 0.004)}:${Math.round(center.lat / 0.004)}`;
+    if (key === previewCell.current) return;
+    previewCell.current = key;
+    const sequence = ++previewSequence.current;
+    setNearbyStatus('loading');
+    fetch(`/api/footprint-preview?lon=${encodeURIComponent(center.lng)}&lat=${encodeURIComponent(center.lat)}`)
+      .then(async response => { if (!response.ok) throw new Error('Lookup failed'); return response.json(); })
+      .then(result => { if (sequence === previewSequence.current) { setNearby(result.candidates); setNearbyStatus('ready'); } })
+      .catch(() => { if (sequence === previewSequence.current) { setNearby([]); setNearbyStatus('error'); } });
+  };
+  const building = data.buildings.find(b => b.id === buildingId);
+  const currentCampusName = campuses.find(item => item.id === campusId)?.name || 'Campus';
+  const floors = data.floors.filter(f => f.buildingId === buildingId).sort((a, b) => a.level - b.level);
+  const currentFloor = data.floors.find(f => f.id === floorId);
+  const selectedElement = data.elements?.find(item => item.id === selectedElementId && item.floorId === floorId);
+  const selectedPoint = data.points.find(item => item.id === selectedPointId && (item.floorId || '') === floorId);
+  const selectedRoad = !floorId ? data.roads?.find(item => item.id === selectedRoadId) : undefined;
+  useEffect(() => { setGeometryText(building ? JSON.stringify(shape(building), null, 2) : ''); }, [buildingId]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    setLoaded(false); centeredOnCampus.current = false;
+    const load = () => fetch(`/api/campus?id=${encodeURIComponent(campusId)}`, { signal: controller.signal }).then(async response => {
+      if (!response.ok) throw new Error('Could not load the campus. Start the API and check the database setup.');
+      return response.json();
+    }).then(result => { setData(result.data); setVegetation(result.data.vegetation || []); setVegetationStatus(result.data.vegetation?.length ? `${result.data.vegetation.length} saved vegetation areas · Overture Maps` : ''); setRevision(result.revision); setLoaded(true); setError(previous => previous.startsWith('Could not load the campus.') ? '' : previous); })
+      .catch(err => { if (err.name !== 'AbortError') { setError('Could not load the campus. Start the API and check the database setup.'); timer = setTimeout(load, 5000); } });
+    load();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [campusId]);
+
+  const refreshCampuses = useCallback(async () => { const response = await fetch('/api/campuses'); if (response.ok) setCampuses((await response.json()).campuses); }, []);
+  useEffect(() => { void refreshCampuses().catch(() => {}); }, [refreshCampuses]);
+
+  const saveCampus = async () => {
+    if (!loaded || saving) return;
+    setSaving(true);
+    try {
+      const response = await fetch(`/api/campus?id=${encodeURIComponent(campusId)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision, data }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not save the campus.');
+      setRevision(result.revision);
+      void refreshCampuses();
+      if (state.current.data === data) { setDirty(false); setError('Campus saved.'); }
+      else { setDirty(true); setError('Earlier changes saved. Newer edits still need to be saved.'); }
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not save the campus.'); }
+    finally { setSaving(false); }
+  };
+
+  const switchCampus = (next: string) => {
+    if (next === campusId) return;
+    if (dirty && !window.confirm('You have unsaved changes. Discard them and switch campuses?')) return;
+    setCampusId(next); setBuildingId(''); setFloorId(''); setSelection([]); setVegetation([]); setVegetationStatus(''); setSelectedNearby(null); setDirty(false); setRoute(null); setShowNearby(next === 'default'); setError('');
+  };
+  const createCampus = async () => {
+    const name = campusName.trim();
+    if (!name) { setError('Enter a campus name.'); return; }
+    if (dirty && !window.confirm('You have unsaved changes. Discard them and create a new campus?')) return;
+    try {
+      const response = await fetch('/api/campuses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not create campus.');
+      setCampuses(previous => [...previous, result]); setCampusName(''); setDirty(false); setBuildingId(''); setFloorId(''); setSelection([]); setShowNearby(false); setCampusId(result.id); setError('Campus created. Turn on nearby buildings to import your campus buildings.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not create campus.'); }
+  };
+  const createCampusFromSelection = async () => {
+    const name = campusName.trim();
+    if (!name || selection.length === 0) { setError('Enter a campus name and select at least one saved building.'); return; }
+    if (dirty) { setError('Save the current campus before copying its buildings.'); return; }
+    try {
+      const response = await fetch('/api/campuses', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }) });
+      const campus = await response.json(); if (!response.ok) throw new Error(campus.error || 'Could not create campus.');
+      const copy = copySelectedCampus(data, selection, id);
+      const saved = await fetch(`/api/campus?id=${encodeURIComponent(campus.id)}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: 0, data: copy }) });
+      const result = await saved.json(); if (!saved.ok) { await refreshCampuses(); throw new Error(result.error || 'The campus was created but its buildings could not be saved.'); }
+      setCampuses(previous => [...previous, campus]); setCampusName(''); setBuildingId(''); setFloorId(''); setSelection([]); setShowNearby(false); setCampusId(campus.id); setError('Campus created with the selected buildings.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not create campus.'); }
+  };
+  const loadVegetation = async () => {
+    const m = map.current; if (!m) return;
+    const requestedCampus = campusId;
+    const center = m.getCenter();
+    setVegetationStatus('Loading mapped vegetation…');
+    try {
+      const response = await fetch(`/api/vegetation-preview?lon=${encodeURIComponent(center.lng)}&lat=${encodeURIComponent(center.lat)}`);
+      if (!response.ok) throw new Error('Vegetation provider unavailable.');
+      const result = await response.json();
+      if (activeCampusId.current !== requestedCampus) return;
+      const features: GeoJSON.Feature<GeoJSON.Polygon | GeoJSON.MultiPolygon>[] = result.features;
+      setVegetation(features); setData(previous => ({ ...previous, vegetation: features })); setDirty(true); setVegetationStatus(features.length ? `${features.length} mapped vegetation areas nearby · Overture Maps. Save the campus to keep them.` : 'No mapped vegetation areas found here.');
+    } catch { if (activeCampusId.current === requestedCampus) setVegetationStatus('Could not load vegetation. Check the connection or try again.'); }
+  };
+
+  const handleMapClick = useCallback((coordinates: Position, pointId?: string, selectedBuildingId?: string, nearbyIndex?: number, elementId?: string, roadId?: string) => {
+    const s = state.current;
+    if (!s.loaded && s.tool !== 'select') { setError('Connect the database before editing the campus.'); return; }
+    if (s.tool === 'select') {
+      if (pointId && s.admin) { setSelectedPointId(pointId); setSelectedElementId(''); setSelectedRoadId(''); setEditingPathVertices(false); }
+      else if (elementId && s.admin) { setSelectedElementId(elementId); setSelectedPointId(''); setSelectedRoadId(''); setEditingPathVertices(false); }
+      else if (roadId && s.admin) { setSelectedRoadId(roadId); setSelectedPointId(''); setSelectedElementId(''); setEditingPathVertices(false); }
+      else if (selectedBuildingId) { setBuildingId(selectedBuildingId); setFloorId(''); setSelectedNearby(null); setSelectedPointId(''); setSelectedElementId(''); setSelectedRoadId(''); setEditingPathVertices(false); }
+      else if (s.admin && nearbyIndex !== undefined && s.nearby[nearbyIndex]) { setSelectedNearby(s.nearby[nearbyIndex]); setEditorStep('buildings'); }
+      return;
+    }
+    if (s.tool === 'move-point') { if (!s.selectedPointId) return; setData(previous => ({ ...previous, points: previous.points.map(point => point.id === s.selectedPointId ? { ...point, coordinates } : point) })); setDirty(true); setTool('select'); setError('Point moved. Save the campus to keep it.'); return; }
+    if (['boundary', 'building', 'road', 'redraw-road', 'erase-road', 'room', 'wall', 'corridor'].includes(s.tool)) return;
+    if (['building', 'redraw-building', 'cut-building', 'building-section', 'floor-outline', 'floor-add-part', 'floor-cut', 'redraw-element', 'plan-anchor', 'room', 'corridor', 'wall'].includes(s.tool)) { if (['room', 'corridor', 'wall', 'redraw-element', 'plan-anchor', 'floor-outline', 'floor-add-part', 'floor-cut'].includes(s.tool) && !s.floorId) { setError('Select a floor before drawing its layout.'); return; } setDraft(previous => s.tool === 'plan-anchor' && previous.length >= 4 ? previous : [...previous, coordinates]); return; }
+    if (s.tool === 'connect') {
+      if (!pointId) { setError('Select a point on the map to connect it.'); return; }
+      if (!s.firstPoint) { setFirstPoint(pointId); setError('Now select the second point.'); return; }
+      const a = s.data.points.find(p => p.id === s.firstPoint), b = s.data.points.find(p => p.id === pointId);
+      if (!a || !b) return;
+      const problem = connectionError(a, b);
+      if (problem) { setError(problem); setFirstPoint(''); return; }
+      if (s.data.edges.some(e => (e.from === a.id && e.to === b.id) || (e.from === b.id && e.to === a.id))) { setError('These points are already connected.'); setFirstPoint(''); return; }
+      setData(previous => ({ ...previous, edges: [...previous.edges, { id: id(), from: a.id, to: b.id, accessible: true }] })); setDirty(true);
+      setFirstPoint(''); setError('Path connected.'); return;
+    }
+    if (s.floorId && !s.buildingId) { setError('Choose a building first.'); return; }
+    if (['room-door', 'destination', 'stairs', 'elevator', 'ramp'].includes(s.tool) && !s.floorId) { setError('Choose a floor before placing indoor points.'); return; }
+    if (s.tool === 'building-entrance' && !s.buildingId) { setError('Select the building this entrance belongs to first.'); return; }
+    const name = s.pointName.trim();
+    if (!name) { setError('Enter a name for this point before placing it.'); return; }
+    const isGate = s.tool === 'campus-gate';
+    const point: Point = { id: id(), name, coordinates, buildingId: isGate ? null : s.buildingId || null, floorId: isGate ? null : s.floorId || null, kind: s.tool as NodeKind, ...(['campus-gate', 'building-entrance'].includes(s.tool) ? { entranceRole: s.entranceRole } : {}) };
+    setData(previous => ({ ...previous, points: [...previous.points, point] })); setDirty(true);
+    setSelectedPointId(point.id); setSelectedElementId(''); setTool('select');
+    setError(`${name} added. Edit its name below if needed, then save the campus.`);
+  }, []);
+
+  useEffect(() => {
+    if (!container.current || map.current) return;
+    const m = new maplibregl.Map({ container: container.current, style: 'https://tiles.openfreemap.org/styles/liberty', center: [78.739, 10.93], zoom: 15, pitch: 45, attributionControl: { compact: true } });
+    map.current = m;
+    let orbit: { x: number; y: number; bearing: number; pitch: number } | null = null;
+    const canvas = m.getCanvas();
+    const orbitStart = (event: MouseEvent) => { if (event.button !== 1) return; event.preventDefault(); orbit = { x: event.clientX, y: event.clientY, bearing: m.getBearing(), pitch: m.getPitch() }; };
+    const orbitMove = (event: MouseEvent) => { if (orbit) m.jumpTo({ bearing: orbit.bearing + (event.clientX - orbit.x) * 0.5, pitch: Math.max(0, Math.min(80, orbit.pitch - (event.clientY - orbit.y) * 0.35)) }); };
+    const orbitEnd = () => { orbit = null; };
+    canvas.addEventListener('mousedown', orbitStart); window.addEventListener('mousemove', orbitMove); window.addEventListener('mouseup', orbitEnd);
+    // Some OpenFreeMap styles reference a toll-booth icon absent from their
+    // sprite. Supply a visible local symbol when MapLibre requests it.
+    m.setMissingStyleImageResolver(imageId => {
+      if (imageId !== 'toll_booth' || m.hasImage(imageId)) return;
+      const canvas = document.createElement('canvas'); canvas.width = 32; canvas.height = 32;
+      const ctx = canvas.getContext('2d'); if (!ctx) return;
+      ctx.fillStyle = '#875f42'; ctx.beginPath(); ctx.arc(16, 16, 15, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = '#ffffff'; ctx.fillRect(8, 17, 5, 8); ctx.fillRect(20, 17, 4, 8);
+      ctx.fillRect(7, 11, 19, 4); ctx.fillRect(11, 8, 10, 3);
+      m.addImage(imageId, ctx.getImageData(0, 0, 32, 32), { pixelRatio: 2 });
+    });
+    m.addControl(new maplibregl.NavigationControl({ visualizePitch: true }), 'bottom-right');
+    m.on('load', () => {
+      for (const source of ['campus-boundary', 'vegetation', 'nearby-buildings', 'campus-buildings', 'floor-outline', 'floor-elements', 'campus-roads', 'campus-edges', 'campus-route', 'campus-points', 'campus-draft', 'corridor-snap']) m.addSource(source, { type: 'geojson', data: collection() });
+      m.addLayer({ id: 'boundary-fill', type: 'fill', source: 'campus-boundary', paint: { 'fill-color': '#7db89d', 'fill-opacity': 0.12 } });
+      m.addLayer({ id: 'boundary-outline', type: 'line', source: 'campus-boundary', paint: { 'line-color': '#388d6b', 'line-width': 2, 'line-dasharray': [3, 2] } });
+      m.addLayer({ id: 'vegetation-fill', type: 'fill', source: 'vegetation', filter: ['==', ['get', 'kind'], 'green'], paint: { 'fill-color': '#8abf8c', 'fill-opacity': 0.48 } });
+      m.addLayer({ id: 'vegetation-trees', type: 'circle', source: 'vegetation', filter: ['==', ['get', 'kind'], 'tree'], paint: { 'circle-color': '#479760', 'circle-radius': 5, 'circle-stroke-color': '#e2f1dc', 'circle-stroke-width': 1 } });
+      m.addLayer({ id: 'nearby-3d', type: 'fill-extrusion', source: 'nearby-buildings', paint: { 'fill-extrusion-color': '#93a9bf', 'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-opacity': 0.78 } });
+      m.addLayer({ id: 'buildings-3d', type: 'fill-extrusion', source: 'campus-buildings', paint: { 'fill-extrusion-color': ['match', ['get', 'reviewStatus'], 'verified', '#718da7', '#a9aec1'], 'fill-extrusion-height': ['get', 'height'], 'fill-extrusion-opacity': 0.92 } });
+      m.addLayer({ id: 'floor-outline-fill', type: 'fill', source: 'floor-outline', paint: { 'fill-color': '#e5eef6', 'fill-opacity': 0.8 } });
+      m.addLayer({ id: 'floor-outline-line', type: 'line', source: 'floor-outline', paint: { 'line-color': '#6d839a', 'line-width': 2, 'line-dasharray': [3, 2] } });
+      m.addLayer({ id: 'floor-room-fill', type: 'fill', source: 'floor-elements', filter: ['==', ['get', 'kind'], 'room'], paint: { 'fill-color': '#78c4ac', 'fill-opacity': 0.55, 'fill-outline-color': '#318972' } });
+      m.addLayer({ id: 'floor-room-outline', type: 'line', source: 'floor-elements', filter: ['==', ['get', 'kind'], 'room'], paint: { 'line-color': '#318972', 'line-width': 2 } });
+      m.addLayer({ id: 'floor-lines', type: 'line', source: 'floor-elements', filter: ['!=', ['get', 'kind'], 'room'], layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': ['match', ['get', 'kind'], 'wall', '#4a5c6f', '#b9c5d0'], 'line-width': ['match', ['get', 'kind'], 'wall', 3, 7] } });
+      m.addLayer({ id: 'floor-labels', type: 'symbol', source: 'floor-elements', layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12 }, paint: { 'text-color': '#29485e', 'text-halo-color': '#ffffff', 'text-halo-width': 1 } });
+      m.addLayer({ id: 'campus-road-lines', type: 'line', source: 'campus-roads', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#60788c', 'line-width': 6 } });
+      m.addLayer({ id: 'path-lines', type: 'line', source: 'campus-edges', paint: { 'line-color': '#667789', 'line-width': 4, 'line-opacity': 0.7 } });
+      m.addLayer({ id: 'route-halo', type: 'line', source: 'campus-route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#ffffff', 'line-width': 10, 'line-opacity': 0.85 } });
+      m.addLayer({ id: 'route-line', type: 'line', source: 'campus-route', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#f1468b', 'line-width': 6 } });
+      m.addLayer({ id: 'draft-line', type: 'line', source: 'campus-draft', paint: { 'line-color': '#3b82f6', 'line-width': 3, 'line-dasharray': [2, 2] } });
+      m.addLayer({ id: 'draft-vertices', type: 'circle', source: 'campus-draft', filter: ['==', ['geometry-type'], 'Point'], paint: { 'circle-radius': 3, 'circle-color': '#2563eb', 'circle-stroke-width': 1, 'circle-stroke-color': '#ffffff' } });
+      m.addLayer({ id: 'corridor-snap-marker', type: 'circle', source: 'corridor-snap', paint: { 'circle-radius': 9, 'circle-color': '#12a875', 'circle-opacity': 0.45, 'circle-stroke-color': '#047857', 'circle-stroke-width': 2 } });
+      m.addLayer({ id: 'point-circles', type: 'circle', source: 'campus-points', paint: { 'circle-radius': 7, 'circle-color': ['match', ['get', 'kind'], 'building-entrance', '#f59e0b', 'room-door', '#a855f7', 'destination', '#f1468b', '#3885d7'], 'circle-stroke-width': 2, 'circle-stroke-color': '#ffffff' } });
+      m.addLayer({ id: 'point-labels', type: 'symbol', source: 'campus-points', layout: { 'text-field': ['get', 'name'], 'text-font': ['Noto Sans Regular'], 'text-size': 12, 'text-offset': [0, 1.4], 'text-anchor': 'top' }, paint: { 'text-color': '#243446', 'text-halo-color': '#ffffff', 'text-halo-width': 1 } });
+      setReady(true);
+      requestPreview.current(m);
+    });
+    m.on('click', e => {
+      const p = m.getLayer('point-circles') ? m.queryRenderedFeatures(e.point, { layers: ['point-circles'] })[0] : undefined;
+      const b = m.getLayer('buildings-3d') ? m.queryRenderedFeatures(e.point, { layers: ['buildings-3d'] })[0] : undefined;
+      const n = m.getLayer('nearby-3d') ? m.queryRenderedFeatures(e.point, { layers: ['nearby-3d'] })[0] : undefined;
+      const f = m.getLayer('floor-room-fill') ? m.queryRenderedFeatures(e.point, { layers: ['floor-lines', 'floor-room-fill'] })[0] : undefined;
+      const r = m.getLayer('campus-road-lines') ? m.queryRenderedFeatures([[e.point.x - 6, e.point.y - 6], [e.point.x + 6, e.point.y + 6]], { layers: ['campus-road-lines'] })[0] : undefined;
+      handleMapClick([e.lngLat.lng, e.lngLat.lat], p?.properties?.id as string | undefined, b?.properties?.id as string | undefined, n ? Number(n.properties?.index) : undefined, f?.properties?.id as string | undefined, r?.properties?.id as string | undefined);
+    });
+    let drawing = false;
+    let lastPixel: { x: number; y: number } | null = null;
+    let strokeOrigin: { x: number; y: number } | null = null;
+    let strokeStartIndex = 0;
+    const snapped = (position: Position) => state.current.tool === 'corridor' ? corridorSnap(state.current.data, state.current.buildingId, state.current.floorId, position) : null;
+    const showSnap = (position: Position | null) => {
+      const source = m.getSource('corridor-snap') as GeoJSONSource | undefined;
+      source?.setData(collection(position ? [{ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: position } }] : []));
+    };
+    const erased = new Set<string>();
+    const eraseAt = (point: { x: number; y: number }) => {
+      const layer = state.current.floorId ? ['floor-lines', 'floor-room-fill'] : ['campus-road-lines'];
+      const hits = m.getLayer(layer[0]) ? m.queryRenderedFeatures([[point.x - 8, point.y - 8], [point.x + 8, point.y + 8]], { layers: layer }) : [];
+      const ids = hits.map(hit => hit.properties?.id).filter((id): id is string => typeof id === 'string' && !erased.has(id));
+      if (!ids.length) return;
+      ids.forEach(id => erased.add(id));
+      if (state.current.floorId) setData(previous => ({ ...previous, elements: (previous.elements || []).filter(item => !ids.includes(item.id)) }));
+      else setData(previous => ({ ...previous, roads: (previous.roads || []).filter(item => !ids.includes(item.id)) }));
+      setSelectedRoadId(''); setSelectedElementId(''); setDirty(true); setError('Map item removed from this draft. Save to keep the change.');
+    };
+    m.on('mousedown', event => {
+      if (!state.current.admin || !state.current.loaded || !['boundary', 'building', 'road', 'redraw-road', 'erase-road', 'room', 'wall', 'corridor'].includes(state.current.tool) || event.originalEvent.button !== 0) return;
+      if (['room', 'wall', 'corridor'].includes(state.current.tool) && !state.current.floorId) { setError('Select a floor before drawing its layout.'); return; }
+      event.preventDefault(); drawing = true; lastPixel = event.point; strokeOrigin = event.point; strokeStartIndex = state.current.draft.length;
+      if (state.current.tool === 'erase-road') { erased.clear(); eraseAt(event.point); return; }
+      const limit = state.current.drawingMode === 'curve' ? 3 : ['line', 'rectangle'].includes(state.current.drawingMode) ? 2 : Infinity;
+      const raw: Position = [event.lngLat.lng, event.lngLat.lat];
+      const snap = state.current.drawingMode === 'curve' && state.current.draft.length === 1 ? null : snapped(raw);
+      setDraft(previous => previous.length >= limit ? previous : [...previous, snap?.coordinates || raw]);
+    });
+    m.on('mousemove', event => {
+      if (state.current.tool === 'corridor') { const candidate = snapped([event.lngLat.lng, event.lngLat.lat]); showSnap(candidate?.coordinates || null); }
+      else showSnap(null);
+      if (!drawing || !['boundary', 'building', 'road', 'redraw-road', 'erase-road', 'room', 'wall', 'corridor'].includes(state.current.tool)) return;
+      if (lastPixel && Math.hypot(event.point.x - lastPixel.x, event.point.y - lastPixel.y) < 6) return;
+      if (state.current.tool === 'erase-road') { lastPixel = event.point; eraseAt(event.point); return; }
+      if (state.current.drawingMode !== 'pencil') return;
+      lastPixel = event.point; setDraft(previous => [...previous, [event.lngLat.lng, event.lngLat.lat]]);
+    });
+    m.on('mouseup', event => {
+      const moved = drawing && strokeOrigin && Math.hypot(event.point.x - strokeOrigin.x, event.point.y - strokeOrigin.y) >= 6;
+      const raw: Position = [event.lngLat.lng, event.lngLat.lat];
+      const end = snapped(raw)?.coordinates || raw;
+      if (moved && state.current.tool !== 'erase-road' && ['line', 'rectangle'].includes(state.current.drawingMode)) setDraft(previous => previous.length >= 2 ? previous : [...previous, end]);
+      else if (moved && state.current.tool === 'corridor' && state.current.drawingMode === 'pencil') setDraft(previous => previous.length > strokeStartIndex + 1 ? [...previous.slice(0, -1), end] : [...previous, end]);
+      drawing = false; lastPixel = null; strokeOrigin = null;
+    });
+    const finishStroke = () => { drawing = false; lastPixel = null; strokeOrigin = null; };
+    window.addEventListener('mouseup', finishStroke);
+    let moveTimer: ReturnType<typeof setTimeout>;
+    m.on('moveend', () => { clearTimeout(moveTimer); moveTimer = setTimeout(() => requestPreview.current(m), 650); });
+    m.on('error', () => setError(previous => previous || 'The map could not load. Check your internet connection.'));
+    return () => { window.removeEventListener('mouseup', finishStroke); canvas.removeEventListener('mousedown', orbitStart); window.removeEventListener('mousemove', orbitMove); window.removeEventListener('mouseup', orbitEnd); clearTimeout(moveTimer); ++previewSequence.current; previewCell.current = ''; m.remove(); map.current = null; };
+  }, [handleMapClick]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !ready) return;
+    const put = (source: string, features: GeoJSON.Feature[]) => (m.getSource(source) as GeoJSONSource | undefined)?.setData(collection(features));
+    const imported = new Set(data.buildings.map(b => b.source));
+    put('nearby-buildings', floorId || !showNearby ? [] : nearby.flatMap((b, index) => imported.has(`Overture Maps: ${b.sourceId}`) ? [] : [{ type: 'Feature' as const, properties: { index, height: b.height }, geometry: shape(b) }]));
+    put('campus-boundary', data.boundary && data.boundary.length >= 3 ? [{ type: 'Feature', properties: {}, geometry: { type: 'Polygon', coordinates: [[...data.boundary, data.boundary[0]]] } }] : []);
+    put('vegetation', floorId ? [] : vegetation);
+    put('campus-buildings', data.buildings.filter(b => !floorId || b.id !== buildingId).flatMap(b => b.sections?.length ? b.sections.map(section => ({ type: 'Feature' as const, properties: { id: b.id, name: `${b.name} · ${section.name}`, height: section.height, reviewStatus: b.reviewStatus || 'draft' }, geometry: section.geometry })) : [{ type: 'Feature' as const, properties: { id: b.id, name: b.name, height: b.height, reviewStatus: b.reviewStatus || 'draft' }, geometry: shape(b) }]));
+    const floorBuilding = data.buildings.find(item => item.id === buildingId);
+    put('floor-outline', floorId && floorBuilding ? [{ type: 'Feature', properties: {}, geometry: data.floors.find(f => f.id === floorId)?.outline || shape(floorBuilding) }] : []);
+    put('floor-elements', (data.elements || []).filter(item => item.floorId === floorId && !!floorId).map(item => ({ type: 'Feature', properties: { id: item.id, name: item.name, kind: item.kind }, geometry: item.kind === 'room' ? { type: 'Polygon', coordinates: [[...item.coordinates, item.coordinates[0]]] } : { type: 'LineString', coordinates: item.coordinates } })));
+    const visible = (p: Point) => (p.floorId || '') === floorId;
+    const byId = new Map(data.points.map(p => [p.id, p]));
+    put('campus-points', data.points.filter(visible).map(p => ({ type: 'Feature', properties: { id: p.id, kind: p.kind, name: p.name }, geometry: { type: 'Point', coordinates: p.coordinates } })));
+    put('campus-edges', data.edges.flatMap(e => { const a = byId.get(e.from), b = byId.get(e.to); return a && b && visible(a) && visible(b) ? [{ type: 'Feature' as const, properties: {}, geometry: { type: 'LineString' as const, coordinates: [a.coordinates, b.coordinates] } }] : []; }));
+    const segments = (route || []).slice(1).flatMap((p, i) => { const previous = route![i]; return visible(previous) && visible(p) ? [{ type: 'Feature' as const, properties: {}, geometry: { type: 'LineString' as const, coordinates: [previous.coordinates, p.coordinates] } }] : []; });
+    put('campus-route', segments);
+    put('campus-roads', floorId ? [] : (data.roads || []).map(road => ({ type: 'Feature', properties: { id: road.id, name: road.name }, geometry: { type: 'LineString', coordinates: road.coordinates } })));
+    put('campus-draft', [...(draft.length > 1 ? [{ type: 'Feature' as const, properties: {}, geometry: { type: 'LineString' as const, coordinates: draft } }] : []), ...draft.map(point => ({ type: 'Feature' as const, properties: {}, geometry: { type: 'Point' as const, coordinates: point } }))]);
+  }, [data, floorId, buildingId, route, draft, ready, nearby, showNearby, vegetation]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !ready) return;
+    if (tool !== 'corridor') (m.getSource('corridor-snap') as GeoJSONSource | undefined)?.setData(collection());
+    if (admin && ['boundary', 'building', 'road', 'redraw-road', 'erase-road', 'room', 'wall', 'corridor'].includes(tool)) { m.dragPan.disable(); m.getCanvas().style.cursor = 'crosshair'; }
+    else { m.dragPan.enable(); m.getCanvas().style.cursor = ''; }
+    return () => { m.dragPan.enable(); m.getCanvas().style.cursor = ''; };
+  }, [tool, admin, ready]);
+
+  const fitCampus = useCallback((duration = 500) => {
+    const m = map.current;
+    if (!m) return;
+    const corners = data.boundary?.length ? data.boundary : data.buildings.flatMap(item => { const g = shape(item); return (g.type === 'Polygon' ? g.coordinates : g.coordinates.flat()).flat().map(p => [p[0], p[1]] as Position); });
+    if (!corners.length) return;
+    const bounds = corners.reduce((result, point) => result.extend(point), new maplibregl.LngLatBounds(corners[0], corners[0]));
+    m.fitBounds(bounds, { padding: 80, maxZoom: 18, duration });
+  }, [data.boundary, data.buildings]);
+
+  useEffect(() => {
+    if (!ready || !loaded || centeredOnCampus.current) return;
+    centeredOnCampus.current = true;
+    fitCampus(0);
+  }, [loaded, ready, fitCampus]);
+
+  useEffect(() => {
+    if (!ready) return;
+    if (previousFloor.current && !floorId) fitCampus();
+    previousFloor.current = floorId;
+  }, [floorId, ready, fitCampus]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !ready || !floorId) return;
+    const selected = data.buildings.find(item => item.id === buildingId);
+    if (!selected) return;
+    const g = shape(selected);
+    const corners = (g.type === 'Polygon' ? g.coordinates : g.coordinates.flat()).flat();
+    const bounds = corners.reduce((result, point) => result.extend([point[0], point[1]]), new maplibregl.LngLatBounds(corners[0] as Position, corners[0] as Position));
+    m.fitBounds(bounds, { padding: 90, maxZoom: 20, pitch: 0, duration: 500 });
+    setView3d(false); setTool(current => current === 'connect' ? current : 'select'); setDraft([]); setSelectedElementId(''); setSelectedPointId(''); setPendingPlan('');
+  }, [floorId, ready]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !ready || !admin || !editingVertices || !building || floorId) return;
+    const section = editSectionId ? building.sections?.find(item => item.id === editSectionId) : undefined;
+    if (editSectionId && !section) return;
+    const original = section ? section.geometry : shape(building);
+    const polygons = original.type === 'Polygon' ? [original.coordinates] : original.coordinates;
+    const vertices = polygons.flatMap((poly, pi) => poly.flatMap((ring, ri) => ring.slice(0, -1).map((position, vi) => ({ pi, ri, vi, position }))));
+    if (vertices.length > 300) { setError('This footprint has more than 300 corners; redraw or use the detailed geometry editor.'); return; }
+    const markers = vertices.map(({ pi, ri, vi, position }) => {
+      const element = document.createElement('button'); element.type = 'button'; element.className = 'fresh-vertex'; element.title = 'Drag to move footprint corner';
+      const marker = new maplibregl.Marker({ element, draggable: true }).setLngLat([position[0], position[1]]).addTo(m);
+      marker.on('dragend', async () => {
+        const geometry = structuredClone(original);
+        const polys = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+        const ring = polys[pi][ri], point = marker.getLngLat();
+        ring[vi] = [point.lng, point.lat]; if (vi === 0) ring[ring.length - 1] = [point.lng, point.lat];
+        const footprint = polys[0][0].slice(0, -1).map(p => [p[0], p[1]] as Position);
+        try {
+          const updatedSections = section ? (building.sections || []).map(part => part.id === section.id ? { ...part, geometry } : part) : undefined;
+          const outline = updatedSections ? updatedSections.length === 1 ? updatedSections[0].geometry : await computeGeometry('union', updatedSections.map(part => part.geometry)) : geometry;
+          const outlineFootprint = updatedSections ? geometryFootprint(outline) : footprint;
+          setData(previous => ({ ...previous, buildings: previous.buildings.map(item => item.id !== building.id ? item : { ...item, ...(updatedSections ? { sections: updatedSections } : {}), geometry: outline, footprint: outlineFootprint, reviewStatus: 'draft' }) }));
+          setGeometryText(JSON.stringify(outline, null, 2)); setDirty(true); setError('Shape changed. Check the building and floor alignment, then save.');
+        } catch (err) { marker.setLngLat([position[0], position[1]]); setError(err instanceof Error ? err.message : 'Could not resize this section.'); }
+      });
+      return marker;
+    });
+    return () => { markers.forEach(marker => marker.remove()); };
+  }, [admin, editingVertices, editSectionId, building, floorId, ready]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !ready || !admin || !editingTransform || !building || floorId) return;
+    const [west, south, east, north] = buildingBounds(shape(building));
+    if (!(east > west && north > south)) return;
+    const center: Position = [(west + east) / 2, (south + north) / 2];
+    const handles: maplibregl.Marker[] = [];
+    const renderPreview = (next: Campus) => {
+      const features = next.buildings.flatMap(b => b.sections?.length ? b.sections.map(section => ({ type: 'Feature' as const, properties: { id: b.id, name: section.name, height: section.height, reviewStatus: b.reviewStatus || 'draft' }, geometry: section.geometry })) : [{ type: 'Feature' as const, properties: { id: b.id, name: b.name, height: b.height, reviewStatus: b.reviewStatus || 'draft' }, geometry: shape(b) }]);
+      (m.getSource('campus-buildings') as GeoJSONSource | undefined)?.setData(collection(features));
+    };
+    const addHandle = (at: Position, kind: 'move' | 'resize', opposite?: Position) => {
+      const element = document.createElement('button'); element.type = 'button'; element.className = kind === 'move' ? 'fresh-move-handle' : 'fresh-resize-handle'; element.title = kind === 'move' ? 'Drag building to move' : 'Drag corner to resize'; element.textContent = kind === 'move' ? '✥' : '↔';
+      const marker = new maplibregl.Marker({ element, draggable: true }).setLngLat(at).addTo(m);
+      const transformFor = (): Affine | null => {
+        const location = marker.getLngLat();
+        if (kind === 'move') { const dx = location.lng - at[0], dy = location.lat - at[1]; return ([x, y]) => [x + dx, y + dy]; }
+        if (!opposite) return null;
+        const sx = (location.lng - opposite[0]) / (at[0] - opposite[0]), sy = (location.lat - opposite[1]) / (at[1] - opposite[1]);
+        if (!Number.isFinite(sx) || !Number.isFinite(sy) || sx < 0.05 || sy < 0.05 || sx > 10 || sy > 10) return null;
+        return ([x, y]) => [opposite[0] + (x - opposite[0]) * sx, opposite[1] + (y - opposite[1]) * sy];
+      };
+      marker.on('drag', () => { const transform = transformFor(); if (transform) renderPreview(transformBuilding(data, building.id, transform)); });
+      marker.on('dragend', () => {
+        const transform = transformFor();
+        if (!transform) { marker.setLngLat(at); renderPreview(data); setError('Resize within the opposite corner, without flipping the building.'); return; }
+        const next = transformBuilding(data, building.id, transform);
+        const updated = next.buildings.find(item => item.id === building.id);
+        if (updated) setGeometryText(JSON.stringify(shape(updated), null, 2));
+        setData(next); setRoute(null); setDirty(true); setError(kind === 'move' ? 'Building and its floor data moved. Save to keep the change.' : 'Building and its floor data resized. Save to keep the change.');
+      });
+      handles.push(marker);
+    };
+    addHandle(center, 'move');
+    addHandle([west, north], 'resize', [east, south]); addHandle([east, north], 'resize', [west, south]);
+    addHandle([east, south], 'resize', [west, north]); addHandle([west, south], 'resize', [east, north]);
+    return () => handles.forEach(marker => marker.remove());
+  }, [admin, editingTransform, building, data, floorId, ready]);
+
+  useEffect(() => {
+    const m = map.current;
+    const item = selectedElement || selectedRoad;
+    if (!m || !ready || !admin || !editingPathVertices || !item) return;
+    if (item.coordinates.length > 300) { setError('This item has more than 300 points. Redraw it to simplify the shape.'); return; }
+    const markers = item.coordinates.map((position, index) => {
+      const element = document.createElement('button'); element.type = 'button'; element.className = 'fresh-vertex'; element.title = 'Drag to move this point';
+      const marker = new maplibregl.Marker({ element, draggable: true }).setLngLat(position).addTo(m);
+      marker.on('dragend', () => {
+        const location = marker.getLngLat(), coordinates = item.coordinates.map((p, i) => i === index ? [location.lng, location.lat] as Position : p);
+        if (selectedElement) setData(previous => ({ ...previous, elements: (previous.elements || []).map(entry => entry.id === item.id ? { ...entry, coordinates } : entry) }));
+        else setData(previous => ({ ...previous, roads: (previous.roads || []).map(entry => entry.id === item.id ? { ...entry, coordinates } : entry) }));
+        setDirty(true); setRoute(null); setError('Shape point moved. Save the campus to keep the change.');
+      });
+      return marker;
+    });
+    return () => markers.forEach(marker => marker.remove());
+  }, [admin, editingPathVertices, ready, selectedElement, selectedRoad]);
+
+  useEffect(() => {
+    const m = map.current;
+    if (!m || !ready || !m.getLayer('floor-outline-fill')) return;
+    if (m.getLayer('floor-plan-image-layer')) m.removeLayer('floor-plan-image-layer');
+    if (m.getSource('floor-plan-image')) m.removeSource('floor-plan-image');
+    const plan = currentFloor?.plan;
+    m.setPaintProperty('floor-outline-fill', 'fill-opacity', plan ? 0.08 : 0.8);
+    if (plan) {
+      m.addSource('floor-plan-image', { type: 'image', url: plan.image, coordinates: plan.corners });
+      m.addLayer({ id: 'floor-plan-image-layer', type: 'raster', source: 'floor-plan-image', paint: { 'raster-opacity': 0.75 } }, 'floor-outline-fill');
+    }
+  }, [ready, currentFloor?.id, currentFloor?.plan]);
+
+  const routeDistance = useMemo(() => (route || []).slice(1).reduce((sum, p, i) => sum + distance(route![i].coordinates, p.coordinates), 0), [route]);
+  const changeTool = (next: Tool) => { setTool(next); setDrawingMode('pencil'); setFirstPoint(''); setDraft([]); setError(''); if (next !== 'select') { setEditingTransform(false); setEditingVertices(false); setEditingPathVertices(false); if (next !== 'move-point') setSelectedPointId(''); } if (next === 'boundary' || next === 'building' || next === 'road') { setView3d(false); map.current?.easeTo({ pitch: 0, bearing: 0, duration: 250 }); } if (['waypoint', 'campus-gate', 'building-entrance', 'room-door', 'destination', 'stairs', 'elevator', 'ramp'].includes(next)) setPointName(next === 'waypoint' ? 'Path point' : next === 'campus-gate' ? 'Campus gate' : next === 'building-entrance' ? 'Building entrance' : next === 'room-door' ? 'Room door' : next === 'elevator' ? 'Lift' : next[0].toUpperCase() + next.slice(1)); };
+  const chooseDrawing = (mode: DrawingMode) => {
+    const next: Tool = editorStep === 'boundary' ? 'boundary' : editorStep === 'buildings' ? 'building' : mode === 'rectangle' ? 'room' : floorId ? (tool === 'wall' ? 'wall' : tool === 'room' && mode === 'pencil' ? 'room' : 'corridor') : tool === 'redraw-road' ? 'redraw-road' : 'road';
+    changeTool(next); setDrawingMode(mode);
+  };
+  const importRoads = async () => {
+    if (!data.boundary?.length) { setError('Draw and finish the campus boundary before importing roads.'); return; }
+    const requestedCampus = campusId;
+    setLookingRoads(true);
+    try {
+      const response = await fetch('/api/roads/lookup', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ boundary: data.boundary }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Could not load mapped roads.');
+      if (activeCampusId.current !== requestedCampus) return;
+      const existing = new Set((state.current.data.roads || []).map(road => road.sourceId).filter(Boolean));
+      const added = (result.roads as { sourceId: string; name: string; coordinates: Position[] }[]).filter(road => { if (!road.sourceId || existing.has(road.sourceId)) return false; existing.add(road.sourceId); return true; }).map(road => ({ ...road, id: id() }));
+      if (added.length) { setData(previous => ({ ...previous, roads: [...(previous.roads || []), ...added] })); setDirty(true); }
+      setError(added.length ? `${added.length} mapped road segments added. Review their crossings and save the campus.` : 'No new mapped roads were found in this boundary. You can draw roads manually.');
+    } catch (err) { if (activeCampusId.current === requestedCampus) setError(err instanceof Error ? err.message : 'Could not load mapped roads.'); }
+    finally { setLookingRoads(false); }
+  };
+  const finishRoad = () => {
+    const coordinates = drawingPoints(drawingMode, draft);
+    if (coordinates.length < 2 || !roadName.trim() || !coordinates.some(p => p[0] !== coordinates[0][0] || p[1] !== coordinates[0][1])) { setError('Enter a road name and draw enough different points for this tool.'); return; }
+    setData(previous => ({ ...previous, roads: tool === 'redraw-road' && selectedRoad ? (previous.roads || []).map(road => road.id === selectedRoad.id ? { ...road, coordinates } : road) : [...(previous.roads || []), { id: id(), name: roadName.trim(), coordinates }] }));
+    setDirty(true); setDraft([]); setTool('select'); setError('Road added. Save the campus to keep it. Points within 2 m can connect to this road.');
+  };
+  const choosePlan = (file?: File) => {
+    if (!file) return;
+    if (!['image/png', 'image/jpeg', 'image/webp'].includes(file.type) || file.size > 1_000_000) { setError('Choose a PNG, JPEG, or WebP image no larger than 1 MB.'); return; }
+    const reader = new FileReader();
+    reader.onload = () => { if (typeof reader.result === 'string') { setPendingPlan(reader.result); changeTool('plan-anchor'); setError('Click the image corners on the map in order: top left, top right, bottom right, bottom left.'); } };
+    reader.onerror = () => setError('Could not read the floor-plan image.');
+    reader.readAsDataURL(file);
+  };
+  const applyPlan = () => {
+    if (!currentFloor || !pendingPlan || draft.length !== 4) { setError('Choose an image and mark all four corners in order.'); return; }
+    const cross = (a: Position, b: Position, c: Position) => (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0]);
+    const turns = draft.map((p, i) => cross(p, draft[(i + 1) % 4], draft[(i + 2) % 4]));
+    if (turns.some(value => Math.abs(value) < 1e-16) || !(turns.every(value => value > 0) || turns.every(value => value < 0))) { setError('Choose four distinct corners around the image without crossing the sides.'); return; }
+    const plan = { image: pendingPlan, corners: draft as [Position, Position, Position, Position] };
+    setData(previous => ({ ...previous, floors: previous.floors.map(f => f.id === currentFloor.id ? { ...f, plan } : f) }));
+    setDirty(true); setPendingPlan(''); setDraft([]); setTool('select'); setError('Floor-plan reference aligned. Save the campus to keep it.');
+  };
+  const finishFloorElement = () => {
+    if (!currentFloor || !buildingId) { setError('Choose a building and floor first.'); return; }
+    const kind = tool === 'redraw-element' ? selectedElement?.kind : tool;
+    if (kind !== 'room' && kind !== 'corridor' && kind !== 'wall') return;
+    const coordinates = tool === 'redraw-element' ? draft : drawingPoints(drawingMode, draft);
+    const minimum = kind === 'room' ? 3 : 2;
+    if (coordinates.length < minimum) { setError(`Draw enough points for this ${kind} and the selected drawing tool.`); return; }
+    if (tool === 'redraw-element' && selectedElement) {
+      setData(previous => ({ ...previous, elements: (previous.elements || []).map(item => item.id === selectedElement.id ? { ...item, coordinates } : item) }));
+    } else {
+      const nearby = kind === 'corridor' ? corridorSnap(data, buildingId, floorId, coordinates[0]) : null;
+      const name = elementName.trim() || (kind === 'corridor' ? nearby?.kind === 'corridor' ? nearby.name : 'Corridor' : '');
+      if (!name) { setError(`Enter a name for this ${kind}.`); return; }
+      const nextId = id();
+      setData(previous => ({ ...previous, elements: [...(previous.elements || []), { id: nextId, name, kind, floorId, buildingId, coordinates }] }));
+      setSelectedElementId(nextId);
+    }
+    setDirty(true); setDraft([]); setElementName(''); setTool('select'); setError(kind === 'corridor' ? 'Corridor added. Draw another branch from it or save the campus.' : 'Floor layout updated. Save the campus to keep it.');
+  };
+  const createBuilding = () => {
+    const footprint = drawingPoints(drawingMode, draft);
+    if (footprint.length < 3) { setError('Draw at least three building corners, or use the rectangle tool.'); return; }
+    const name = buildingName.trim();
+    if (!name) { setError('Enter a building name.'); return; }
+    const newId = id();
+    setData(previous => ({ ...previous, buildings: [...previous.buildings, { id: newId, name, footprint, height: 12, source: 'manual', sourceDate: new Date().toISOString(), heightEstimated: true, reviewStatus: 'draft' }] })); setDirty(true);
+    setBuildingId(newId); setDraft([]); setBuildingName(''); setTool('select'); setError('Building added. Add a floor and entrance points next.');
+  };
+  const finishBoundary = () => {
+    const boundary = drawingPoints(drawingMode, draft);
+    if (boundary.length < 3) { setError('Draw at least three boundary corners, or use the rectangle tool.'); return; }
+    setData(previous => ({ ...previous, boundary })); setDirty(true);
+    setDraft([]); setTool('select'); setError('Campus boundary updated. Save the campus to keep it.');
+  };
+  const clearBoundary = () => {
+    setData(previous => ({ ...previous, boundary: null })); setDraft([]); setTool('select'); setDirty(true);
+    setError('Boundary removed in this draft. Draw a replacement or save the campus to keep it removed.');
+  };
+  const removeSelectedBuilding = () => {
+    if (!building) return;
+    const name = building.name;
+    setData(previous => removeBuilding(previous, building.id));
+    setSelection(previous => previous.filter(item => item !== building.id));
+    setBuildingId(''); setFloorId(''); setSelectedPointId(''); setSelectedElementId(''); setEditingTransform(false); setEditingVertices(false); setTool('select'); setDraft([]); setDirty(true);
+    setError(`${name} and its floors, points and connected paths were removed from this draft. Save to keep the change; reload to undo before saving.`);
+  };
+  const deleteSelectedMapItem = () => {
+    if (selectedPoint) { setData(previous => ({ ...previous, points: previous.points.filter(point => point.id !== selectedPoint.id), edges: previous.edges.filter(edge => edge.from !== selectedPoint.id && edge.to !== selectedPoint.id) })); setSelectedPointId(''); }
+    else if (selectedElement) { setData(previous => ({ ...previous, elements: (previous.elements || []).filter(element => element.id !== selectedElement.id) })); setSelectedElementId(''); }
+    else if (selectedRoad) { setData(previous => ({ ...previous, roads: (previous.roads || []).filter(road => road.id !== selectedRoad.id) })); setSelectedRoadId(''); }
+    else return;
+    setDirty(true); setRoute(null); setError('Selected item removed from this draft. Save to keep the change.');
+  };
+  const finishBuildingRedraw = () => {
+    if (!buildingId || draft.length < 3) { setError('Select a building and click at least three corners.'); return; }
+    if (building?.sections?.length) { setError('Resize the individual sections or remove them before redrawing the complete footprint.'); return; }
+    setData(previous => ({ ...previous, buildings: previous.buildings.map(b => b.id === buildingId ? { ...b, footprint: draft, geometry: undefined, reviewStatus: 'draft' } : b) }));
+    setGeometryText(JSON.stringify({ type: 'Polygon', coordinates: [[...draft, draft[0]]] }, null, 2));
+    setDirty(true); setDraft([]); setTool('select'); setError('Building shape updated and marked as draft. Save the campus to keep it.');
+  };
+  const updateBuilding = (update: Partial<Campus['buildings'][number]>) => {
+    setData(previous => ({ ...previous, buildings: previous.buildings.map(b => b.id === buildingId ? { ...b, ...update } : b) }));
+    setDirty(true);
+  };
+  const computeGeometry = async (operation: 'union' | 'difference', geometries: (GeoJSON.Polygon | GeoJSON.MultiPolygon)[]) => {
+    const response = await fetch('/api/geometry', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ operation, geometries }) });
+    const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Could not update the footprint.');
+    return result.geometry as GeoJSON.Polygon | GeoJSON.MultiPolygon;
+  };
+  const geometryFootprint = (geometry: GeoJSON.Polygon | GeoJSON.MultiPolygon): Position[] => (geometry.type === 'Polygon' ? geometry.coordinates[0] : geometry.coordinates[0][0]).slice(0, -1).map(p => [p[0], p[1]]);
+  const cutBuilding = async () => {
+    if (!building || draft.length < 3) { setError('Select a building and draw at least three corners for the cut.'); return; }
+    try {
+      const cut: GeoJSON.Polygon = { type: 'Polygon', coordinates: [[...draft, draft[0]]] };
+      const geometry = await computeGeometry('difference', [shape(building), cut]);
+      let sections = building.sections;
+      if (sections?.length) {
+        const updated = [];
+        for (const section of sections) updated.push({ ...section, geometry: await computeGeometry('difference', [section.geometry, cut]) });
+        sections = updated;
+      }
+      updateBuilding({ geometry, footprint: geometryFootprint(geometry), ...(sections ? { sections } : {}), reviewStatus: 'draft' }); setGeometryText(JSON.stringify(geometry, null, 2)); setDraft([]); setTool('select'); setError('Cut applied. Save the campus to keep it.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not cut building.'); }
+  };
+  const finishFloorOutline = async () => {
+    if (!currentFloor || !building || draft.length < 3) { setError('Select a floor and draw at least three corners.'); return; }
+    if (tool === 'floor-add-part' && !currentFloor.outline) { setError('Draw this floor’s first outline before adding another part.'); return; }
+    try {
+      const drawn: GeoJSON.Polygon = { type: 'Polygon', coordinates: [[...draft, draft[0]]] };
+      const outline = tool === 'floor-outline' ? drawn : await computeGeometry(tool === 'floor-cut' ? 'difference' : 'union', [currentFloor.outline || shape(building), drawn]);
+      setData(previous => ({ ...previous, floors: previous.floors.map(f => f.id === currentFloor.id ? { ...f, outline } : f) }));
+      setDirty(true); setDraft([]); setTool('select'); setError('Floor outline updated. Save the campus to keep it.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not change the floor outline.'); }
+  };
+  const addBuildingSection = () => {
+    if (!building || draft.length < 3) { setError('Select a building and draw at least three corners for the section.'); return; }
+    const height = Number(sectionHeight), floorCount = sectionFloors.trim() ? Number(sectionFloors) : null;
+    if (!sectionName.trim() || !Number.isFinite(height) || height <= 0 || height > 500 || (floorCount !== null && (!Number.isInteger(floorCount) || floorCount < 1 || floorCount > 200))) { setError('Enter a section name, a valid height and an optional floor count.'); return; }
+    const geometry: GeoJSON.Polygon = { type: 'Polygon', coordinates: [[...draft, draft[0]]] };
+    updateBuilding({ sections: [...(building.sections || []), { id: id(), name: sectionName.trim(), height, floorCount, geometry }], reviewStatus: 'draft' });
+    setSectionName(''); setDraft([]); setTool('select'); setError('Section added. Draw each section of the building, then save.');
+  };
+  const mergeBuildings = async () => {
+    const selected = data.buildings.filter(item => selection.includes(item.id));
+    if (selected.length < 2) { setError('Select at least two imported buildings to merge.'); return; }
+    try {
+      const geometry = await computeGeometry('union', selected.map(shape));
+      const target = selected[0], joined = new Set(selected.map(item => item.id));
+      const sections = selected.flatMap(item => item.sections?.length ? item.sections : [{ id: id(), name: item.name, geometry: shape(item), height: item.height, floorCount: item.floorCount ?? null }]);
+      setData(previous => ({ ...previous,
+        buildings: previous.buildings.filter(item => !joined.has(item.id) || item.id === target.id).map(item => item.id === target.id ? { ...item, geometry, footprint: geometryFootprint(geometry), sections, reviewStatus: 'draft', source: 'Merged building' } : item),
+        floors: previous.floors.map(item => joined.has(item.buildingId) ? { ...item, buildingId: target.id } : item),
+        points: previous.points.map(item => item.buildingId && joined.has(item.buildingId) ? { ...item, buildingId: target.id } : item),
+        elements: (previous.elements || []).map(item => joined.has(item.buildingId) ? { ...item, buildingId: target.id } : item),
+      }));
+      setBuildingId(target.id); setFloorId(''); setSelection([]); setDirty(true); setGeometryText(JSON.stringify(geometry, null, 2)); setError('Buildings merged into one building with separate height sections. Save to keep the changes.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Could not merge buildings.'); }
+  };
+  const applyGeometry = () => {
+    if (building?.sections?.length) { setError('Resize the individual sections or remove them before replacing the complete footprint.'); return; }
+    try {
+      const geometry = JSON.parse(geometryText) as GeoJSON.Polygon | GeoJSON.MultiPolygon;
+      if (!['Polygon', 'MultiPolygon'].includes(geometry.type) || !Array.isArray(geometry.coordinates)) throw new Error();
+      const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates;
+      const validRing = (ring: number[][]) => Array.isArray(ring) && ring.length >= 4 && ring.every(p => Array.isArray(p) && p.length === 2 && p.every(Number.isFinite) && Math.abs(p[0]) <= 180 && Math.abs(p[1]) <= 90) && ring[0][0] === ring[ring.length - 1][0] && ring[0][1] === ring[ring.length - 1][1];
+      if (!polygons.length || !polygons.every(poly => Array.isArray(poly) && poly.length && poly.every(validRing))) throw new Error();
+      updateBuilding({ geometry, footprint: polygons[0][0].slice(0, -1).map(p => [p[0], p[1]]), reviewStatus: 'draft' });
+      setError('Footprint updated. Save the campus to check and retain it.');
+    } catch { setError('Enter a valid GeoJSON Polygon or MultiPolygon with closed rings.'); }
+  };
+  const lookupFootprints = async () => {
+    if (!data.boundary || data.boundary.length < 3) { setError('Draw and save a campus boundary before searching for footprints.'); return; }
+    const xs = data.boundary.map(point => point[0]), ys = data.boundary.map(point => point[1]);
+    const bounds = [Math.min(...xs), Math.min(...ys), Math.max(...xs), Math.max(...ys)];
+    setLookingUp(true); setCandidates([]);
+    try {
+      const response = await fetch('/api/footprints', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ bounds }) });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error || 'Footprint lookup failed.');
+      setCandidates(result.candidates);
+      setError(result.candidates.length ? `${result.candidates.length} candidates found in the boundary's surrounding rectangle. Review each footprint before saving.${result.skipped ? ` ${result.skipped} complex shapes could not be imported.` : ''}` : 'No supported building footprints were found. Draw buildings manually.');
+    } catch (err) { setError(err instanceof Error ? err.message : 'Footprint lookup failed.'); }
+    finally { setLookingUp(false); }
+  };
+  const importFootprint = (candidate: FootprintCandidate, index?: number) => {
+    if (candidate.sourceId && data.buildings.some(b => b.source === `Overture Maps: ${candidate.sourceId}`)) { setError('This footprint has already been imported.'); return; }
+    const newId = id();
+    setData(previous => ({ ...previous, buildings: [...previous.buildings, { id: newId, name: candidate.name, height: candidate.height, footprint: candidate.footprint, geometry: candidate.geometry, source: `Overture Maps${candidate.sourceId ? `: ${candidate.sourceId}` : ''}`, sourceDate: new Date().toISOString(), heightEstimated: candidate.heightEstimated, reviewStatus: 'draft' }] }));
+    if (index !== undefined) setCandidates(previous => previous.filter((_, i) => i !== index));
+    setSelectedNearby(null);
+    setBuildingId(newId); setFloorId(''); setDirty(true);
+    const first = candidate.footprint[0]; if (first) map.current?.flyTo({ center: first, zoom: Math.max(map.current.getZoom(), 17) });
+    setError(`Imported as a draft${candidate.heightEstimated ? '; the height is estimated' : ''}. Verify its position and details, then save.`);
+  };
+  const locateCoordinates = () => {
+    const lat = Number(latitude), lon = Number(longitude);
+    if (!latitude.trim() || !longitude.trim() || !Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat) > 90 || Math.abs(lon) > 180) { setError('Enter a valid latitude and longitude.'); return; }
+    map.current?.flyTo({ center: [lon, lat], zoom: 17 }); setError('');
+  };
+  const searchPlaces = async () => {
+    const query = placeQuery.trim();
+    if (query.length < 2) { setError('Enter at least two characters to search for a town or city.'); return; }
+    setSearchingPlaces(true); setPlaces([]);
+    try {
+      const response = await fetch(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(query)}&count=8&language=en&format=json`);
+      if (!response.ok) throw new Error('Location search is unavailable. Use coordinates or move the map instead.');
+      const result = await response.json();
+      const matches: PlaceResult[] = (result.results || []).filter((place: PlaceResult) => Number.isFinite(place.latitude) && Number.isFinite(place.longitude));
+      setPlaces(matches); setError(matches.length ? '' : 'No town or city found. Try another name or use coordinates.');
+    } catch { setError('Location search is unavailable. Use coordinates or move the map instead.'); }
+    finally { setSearchingPlaces(false); }
+  };
+  const addFloor = () => {
+    if (!buildingId) return;
+    const name = floorName.trim();
+    if (!name) { setError('Enter a floor name.'); return; }
+    if (!floorLevel.trim() || !Number.isInteger(Number(floorLevel))) { setError('Enter a whole-number floor level.'); return; }
+    if (floors.some(item => item.level === Number(floorLevel))) { setError('This building already has a floor at that level.'); return; }
+    const newId = id();
+    setData(previous => ({ ...previous, floors: [...previous.floors, { id: newId, buildingId, name, level: Number(floorLevel) }] })); setDirty(true);
+    setFloorId(newId);
+  };
+  const calculate = () => {
+    if (!start || !end || start === end) { setError('Choose different start and destination points.'); setRoute(null); return; }
+    try {
+      const found = findRoute(data, start, end, accessible);
+      setRoute(found); setError(found ? '' : 'No connected route found. Check that points are close to roads or corridors and that entrances and floors are connected in the editor.');
+    } catch (err) { setRoute(null); setError(err instanceof Error ? err.message : 'Could not calculate the route.'); }
+  };
+
+  return <div className="fresh-app">
+    <aside className="fresh-sidebar">
+      <div className="fresh-brand"><div className="fresh-logo"><Navigation size={20} /></div><div><strong>WAYFINDER</strong><span>CAMPUS NAVIGATION</span></div></div>
+      <div className="fresh-panel-heading"><span>EXPLORE YOUR CAMPUS</span><button title={admin ? 'Close editor' : 'Open editor'} onClick={() => { setAdmin(!admin); changeTool('select'); }}><Settings2 size={18} /></button></div>
+      <label className="fresh-label">CAMPUS<select value={campusId} onChange={e => switchCampus(e.target.value)}>{!campuses.some(c => c.id === 'default') && <option value="default">Default workspace</option>}{campuses.map(campus => <option key={campus.id} value={campus.id}>{campus.name}</option>)}</select></label>
+      {!admin ? <>
+        <h1>Where to?</h1><p className="fresh-muted">Find your way from the campus to the room.</p>
+        <label className="fresh-label">STARTING POINT<select value={start} onChange={e => { setStart(e.target.value); setRoute(null); }}><option value="">Choose a starting point</option>{data.points.map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        <label className="fresh-label">DESTINATION<select value={end} onChange={e => { setEnd(e.target.value); setRoute(null); }}><option value="">Choose a destination</option>{data.points.filter(p => ['destination', 'room-door', 'building-entrance', 'campus-gate', 'stairs', 'elevator', 'ramp'].includes(p.kind)).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}</select></label>
+        <label className="fresh-checkbox"><input type="checkbox" checked={accessible} onChange={e => setAccessible(e.target.checked)} /> Accessible paths only</label>
+        <button className="fresh-primary" onClick={calculate}><Route size={17} /> Find route</button>
+        {route && <div className="fresh-result"><span>YOUR ROUTE</span><strong>{Math.round(routeDistance)} m</strong><p>Follow the highlighted paths. Select a building and floor to see its indoor segment.</p></div>}
+        {data.points.length === 0 && data.buildings.length === 0 && <div className="fresh-empty"><MapIcon size={22} /><strong>A fresh map awaits</strong><p>Open the editor to add your first building and paths.</p><button onClick={() => setAdmin(true)}>Open map editor →</button></div>}
+      </> : <>
+        <div className="fresh-editor-title"><div><h1>Map editor</h1><p className="fresh-muted">Create a new campus from scratch.</p></div><button onClick={() => { setAdmin(false); changeTool('select'); }}><X size={18} /></button></div>
+        <nav className="fresh-steps" aria-label="Map editing stages">{([['campus','1. Campus'],['boundary','2. Boundary'],['buildings','3. Buildings'],['roads','4. Roads & gates'],['entrances','5. Entrances'],['floors','6. Floors']] as const).map(([step,label]) => <button key={step} className={editorStep === step ? 'active' : ''} onClick={() => { setEditorStep(step); setEditingTransform(false); setEditingVertices(false); if (step !== 'floors') setFloorId(''); changeTool('select'); }}>{label}</button>)}</nav>
+        {editorStep === 'boundary' && data.boundary && <><p className="fresh-hint">Remove the existing boundary to redraw it. Your buildings and paths stay in place.</p><button className="fresh-small fresh-lookup" onClick={clearBoundary}>Remove campus boundary</button></>}
+        <section hidden={editorStep !== 'campus'}>
+        <label className="fresh-label">NEW CAMPUS NAME<input value={campusName} onChange={e => setCampusName(e.target.value)} placeholder="e.g. Technology Campus" /></label><button className="fresh-small fresh-lookup" onClick={createCampus}>Create empty campus</button>
+        </section>
+        <section hidden={editorStep !== 'buildings'}>
+        {data.buildings.length > 0 && <><p className="fresh-hint">Select imported buildings to merge them or copy them into a named campus.</p><div className="fresh-candidates">{data.buildings.map(item => <label className="fresh-checkbox" key={item.id}><input type="checkbox" checked={selection.includes(item.id)} onChange={e => setSelection(previous => e.target.checked ? [...previous, item.id] : previous.filter(value => value !== item.id))} /> {item.name}</label>)}</div><button className="fresh-small fresh-lookup" onClick={createCampusFromSelection}>Create campus from selected ({selection.length})</button><button className="fresh-small fresh-lookup" disabled={selection.length < 2} onClick={() => void mergeBuildings()}>Merge selected buildings ({selection.length})</button></>}
+        <label className="fresh-checkbox"><input type="checkbox" checked={showNearby} onChange={e => setShowNearby(e.target.checked)} /> Show nearby unverified buildings</label>
+        {selectedNearby && <div className="fresh-empty"><strong>{selectedNearby.name}</strong><p>Unverified nearby footprint. Import it as a draft, then check its shape and height.</p><button onClick={() => importFootprint(selectedNearby)}>Import building as draft →</button></div>}
+        </section>
+        <section hidden={editorStep !== 'campus'}>
+        <button className="fresh-small fresh-lookup" onClick={() => void loadVegetation()}>Load vegetation in this area</button>{vegetationStatus && <p className="fresh-hint">{vegetationStatus} · <a href="https://overturemaps.org/" target="_blank" rel="noreferrer">Overture Maps Foundation</a></p>}
+        <label className="fresh-label">FIND A TOWN OR CITY<input value={placeQuery} onChange={e => setPlaceQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); void searchPlaces(); } }} placeholder="e.g. Tiruchirappalli" /></label><button className="fresh-small fresh-lookup" disabled={searchingPlaces} onClick={searchPlaces}>{searchingPlaces ? 'Searching…' : 'Search location'}</button>
+        {places.length > 0 && <div className="fresh-candidates">{places.map(place => <button key={place.id} onClick={() => { map.current?.flyTo({ center: [place.longitude, place.latitude], zoom: 14 }); setPlaces([]); setError('Move or zoom the map to find your campus.'); }}>{[place.name, place.admin1, place.country].filter(Boolean).join(', ')}</button>)}<p className="fresh-hint">Locations: <a href="https://www.geonames.org/" target="_blank" rel="noreferrer">GeoNames</a> via Open-Meteo. Search covers towns and cities; use coordinates for a specific campus.</p></div>}
+        <div className="fresh-row"><label className="fresh-label">LATITUDE<input inputMode="decimal" value={latitude} onChange={e => setLatitude(e.target.value)} placeholder="e.g. 10.930" /></label><label className="fresh-label">LONGITUDE<input inputMode="decimal" value={longitude} onChange={e => setLongitude(e.target.value)} placeholder="e.g. 78.739" /></label></div><button className="fresh-small fresh-lookup" onClick={locateCoordinates}>Go to coordinates</button>
+        </section>
+        <section hidden={editorStep !== 'buildings'}>
+        <button className="fresh-small fresh-lookup" disabled={!loaded || lookingUp} onClick={lookupFootprints}>{lookingUp ? 'Searching Overture…' : 'Find building footprints'}</button>
+        {candidates.length > 0 && <div className="fresh-candidates"><p className="fresh-hint">Overture Maps candidates · review on the map. © OpenStreetMap contributors and Overture Maps Foundation.</p>{candidates.map((candidate, index) => <button key={`${candidate.sourceId}-${index}`} onClick={() => importFootprint(candidate, index)}>{candidate.name} <span>Import draft +</span></button>)}</div>}
+        </section>
+        <section hidden={!['buildings','entrances','floors'].includes(editorStep)}>
+        <label className="fresh-label">BUILDING<select value={buildingId} onChange={e => { setBuildingId(e.target.value); setFloorId(''); }}><option value="">Campus overview</option>{data.buildings.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}</select></label>
+        </section>
+        <section hidden={editorStep !== 'buildings'}>
+        {building && <div className="fresh-building-properties"><span className="fresh-section">BUILDING DETAILS · {(building.reviewStatus || 'draft').toUpperCase()}</span><label className="fresh-label">NAME<input value={building.name} onChange={e => updateBuilding({ name: e.target.value, reviewStatus: 'draft' })} /></label><label className="fresh-label">HEIGHT (METRES)<input type="number" min="1" max="500" value={building.height} onChange={e => updateBuilding({ height: Number(e.target.value), heightEstimated: false, reviewStatus: 'draft' })} /></label><label className="fresh-label">NUMBER OF FLOORS<input type="number" min="1" max="200" placeholder="Unknown" value={building.floorCount ?? ''} onChange={e => updateBuilding({ floorCount: e.target.value === '' ? null : Number(e.target.value), reviewStatus: 'draft' })} /></label><p className="fresh-hint">Source: {building.source || 'manual'}{building.sourceDate ? ` · Added ${new Date(building.sourceDate).toLocaleDateString()}` : ''}. {building.heightEstimated !== false ? 'Height is estimated.' : 'Height supplied by source or admin.'} Floor count is descriptive; add floor plans separately.</p><div className="fresh-row"><button className="fresh-small" onClick={() => changeTool('redraw-building')}>Redraw footprint</button><button className="fresh-small" onClick={() => updateBuilding({ reviewStatus: building.reviewStatus === 'verified' ? 'draft' : 'verified' })}>{building.reviewStatus === 'verified' ? 'Mark draft' : 'Mark verified'}</button></div></div>}
+        {building && <><p className="fresh-hint">Removing this building also removes its floors, indoor items, entrances, and connected paths. Save to apply; reload before saving to undo.</p><button className="fresh-small fresh-lookup" onClick={removeSelectedBuilding}>Remove selected building</button></>}
+        {building && <details className="fresh-hint"><summary>Edit detailed footprint (GeoJSON)</summary><p>Edit Polygon or MultiPolygon coordinates, including any courtyard holes. Redrawing the footprint replaces all parts with one outline.</p><textarea aria-label="Building footprint GeoJSON" value={geometryText} onChange={e => setGeometryText(e.target.value)} rows={8} style={{ width: '100%' }} /><button className="fresh-small" onClick={applyGeometry}>Apply detailed footprint</button></details>}
+        {building && !floorId && <>
+          <p className="fresh-section">BUILDING SHAPE</p><p className="fresh-hint">Hold the middle mouse button and drag to orbit. Drag corners to resize the footprint; use the height field above for height.</p>
+          <div className="fresh-row"><button className="fresh-small" onClick={() => { setEditingVertices(false); setEditingTransform(!editingTransform); changeTool('select'); }}>{editingTransform ? 'Finish moving building' : 'Move / resize building'}</button><button className="fresh-small" disabled={!!building.sections?.length} onClick={() => { setEditingTransform(false); setEditSectionId(''); setEditingVertices(editSectionId ? true : !editingVertices); changeTool('select'); }}>{editingVertices && !editSectionId ? 'Finish moving corners' : 'Move footprint corners'}</button><button className="fresh-small" onClick={() => { setEditingTransform(false); setEditingVertices(false); changeTool('cut-building'); }}>Cut hole or shape</button></div>{!!building.sections?.length && <p className="fresh-hint">For a building with sections, move each section's corners to keep its outline aligned.</p>}
+          <p className="fresh-section">BUILDING SECTIONS</p><p className="fresh-hint">Draw each section separately to give different parts different heights and floor counts. Floor count describes the section; floor layouts are edited below.</p>
+          <button className="fresh-small" onClick={() => { setEditingVertices(false); changeTool('building-section'); }}>Draw building section</button>
+          {building.sections?.map(section => <div className="fresh-building-properties" key={section.id}>
+            <label className="fresh-label">SECTION NAME<input value={section.name} onChange={e => updateBuilding({ sections: building.sections!.map(item => item.id === section.id ? { ...item, name: e.target.value } : item), reviewStatus: 'draft' })} /></label>
+            <div className="fresh-row"><label className="fresh-label">HEIGHT (M)<input type="number" min="1" max="500" value={section.height} onChange={e => updateBuilding({ sections: building.sections!.map(item => item.id === section.id ? { ...item, height: Number(e.target.value) } : item), reviewStatus: 'draft' })} /></label><label className="fresh-label">FLOORS<input type="number" min="1" max="200" value={section.floorCount ?? ''} onChange={e => updateBuilding({ sections: building.sections!.map(item => item.id === section.id ? { ...item, floorCount: e.target.value ? Number(e.target.value) : null } : item), reviewStatus: 'draft' })} /></label></div>
+            <div className="fresh-row"><button className="fresh-small" onClick={() => { setEditingTransform(false); const same = editingVertices && editSectionId === section.id; setEditSectionId(section.id); setEditingVertices(!same); changeTool('select'); }}>{editingVertices && editSectionId === section.id ? 'Finish moving corners' : 'Move section corners'}</button><button className="fresh-small" onClick={() => { setEditingVertices(false); updateBuilding({ sections: building.sections!.filter(item => item.id !== section.id), reviewStatus: 'draft' }); }}>Remove section</button></div>
+          </div>)}
+        </>}
+        </section>
+        <section hidden={editorStep !== 'floors'}>
+        <label className="fresh-label">FLOOR<select value={floorId} onChange={e => setFloorId(e.target.value)}><option value="">Outdoor map</option>{floors.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}</select></label>
+        {buildingId && <div className="fresh-row"><label className="fresh-label">NEW FLOOR NAME<input value={floorName} onChange={e => setFloorName(e.target.value)} /></label><label className="fresh-label">LEVEL<input type="number" step="1" value={floorLevel} onChange={e => setFloorLevel(e.target.value)} /></label><button className="fresh-small" onClick={addFloor}><Plus size={15} /> Floor</button></div>}
+        {currentFloor && <><p className="fresh-section">THIS FLOOR'S FOOTPRINT</p><p className="fresh-hint">Draw the actual outline for this level. Add separate parts or cut openings when this floor covers only part of the building.</p><div className="fresh-row"><button className="fresh-small" onClick={() => changeTool('floor-outline')}>Draw floor outline</button><button className="fresh-small" onClick={() => changeTool('floor-add-part')}>Add floor part</button><button className="fresh-small" onClick={() => changeTool('floor-cut')}>Cut floor</button></div>{currentFloor.outline && <button className="fresh-small" onClick={() => { setData(previous => ({ ...previous, floors: previous.floors.map(f => f.id === currentFloor.id ? { ...f, outline: null } : f) })); setDirty(true); }}>Use building outline</button>}</>}
+        {currentFloor && <><p className="fresh-hint">Draw directly on the map over the building outline. The plan uses map coordinates, so it stays aligned when you zoom or rotate.</p><label className="fresh-label">FLOOR PLAN REFERENCE (PNG, JPEG OR WEBP, MAX 1 MB)<input type="file" accept="image/png,image/jpeg,image/webp" onChange={e => { choosePlan(e.target.files?.[0]); e.target.value = ''; }} /></label>{currentFloor.plan && <div className="fresh-row"><button className="fresh-small" onClick={() => { setPendingPlan(currentFloor.plan!.image); changeTool('plan-anchor'); }}>Realign reference</button><button className="fresh-small" onClick={() => { setData(previous => ({ ...previous, floors: previous.floors.map(f => f.id === currentFloor.id ? { ...f, plan: null } : f) })); setDirty(true); }}>Remove reference</button></div>}{tool === 'plan-anchor' && <><p className="fresh-hint">Click four corners in image order: top left, top right, bottom right, bottom left. This sets its position, scale and rotation.</p><button className="fresh-primary" onClick={applyPlan}>Align reference ({draft.length}/4)</button></>}<p className="fresh-section">FLOOR LAYOUT</p><div className="fresh-candidates">{(data.elements || []).filter(item => item.floorId === floorId).map(item => <button key={item.id} onClick={() => { setSelectedElementId(item.id); setSelectedPointId(''); setSelectedRoadId(''); setEditingPathVertices(false); changeTool('select'); }}>{item.name} <span>{item.kind}</span></button>)}{!(data.elements || []).some(item => item.floorId === floorId) && <p className="fresh-hint">No floor layout yet. Draw a room, corridor, or wall.</p>}</div>{selectedElement && <div className="fresh-building-properties"><label className="fresh-label">SELECTED {selectedElement.kind.toUpperCase()}<input value={selectedElement.name} onChange={e => { const name = e.target.value; setData(previous => ({ ...previous, elements: (previous.elements || []).map(item => item.id === selectedElement.id ? { ...item, name } : item) })); setDirty(true); }} /></label><div className="fresh-row"><button className="fresh-small" onClick={() => changeTool('redraw-element')}>Redraw shape</button><button className="fresh-small" onClick={() => { setData(previous => ({ ...previous, elements: (previous.elements || []).filter(item => item.id !== selectedElement.id) })); setSelectedElementId(''); setDirty(true); }}>Remove from floor</button></div></div>}</>}
+        </section>
+        {selectedPoint && <div className="fresh-building-properties"><label className="fresh-label">SELECTED {selectedPoint.kind.toUpperCase()}<input value={selectedPoint.name} onChange={e => { const name = e.target.value; setData(previous => ({ ...previous, points: previous.points.map(item => item.id === selectedPoint.id ? { ...item, name } : item) })); setDirty(true); }} /></label><div className="fresh-row"><button className="fresh-small" onClick={() => changeTool('move-point')}>Move point</button><button className="fresh-small" onClick={() => { setData(previous => ({ ...previous, points: previous.points.filter(item => item.id !== selectedPoint.id), edges: previous.edges.filter(edge => edge.from !== selectedPoint.id && edge.to !== selectedPoint.id) })); setSelectedPointId(''); setDirty(true); setError('Point and its connected paths removed. Save to keep this change.'); }}>Remove point</button></div></div>}
+        {selectedPoint && ['campus-gate', 'building-entrance'].includes(selectedPoint.kind) && <label className="fresh-label">ENTRANCE TYPE<select value={selectedPoint.entranceRole || 'main'} onChange={e => { const entranceRole = e.target.value as 'main' | 'side'; setData(previous => ({ ...previous, points: previous.points.map(item => item.id === selectedPoint.id ? { ...item, entranceRole } : item) })); setDirty(true); }}><option value="main">Main entrance</option><option value="side">Side entrance</option></select></label>}
+        {selectedPoint?.kind === 'destination' && selectedPoint.floorId && <><p className="fresh-hint">If this point marks a room's door, convert it so it connects directly to the corridor.</p><button className="fresh-small" onClick={() => { setData(previous => ({ ...previous, points: previous.points.map(point => point.id === selectedPoint.id ? { ...point, kind: 'room-door' } : point) })); setDirty(true); setRoute(null); setError('Point converted to a room door. Save the campus to keep this change.'); }}>Convert to room door</button></>}
+        {(selectedElement || selectedRoad) && <button className="fresh-small" onClick={() => { changeTool('select'); setEditingPathVertices(previous => !previous); }}>{editingPathVertices ? 'Finish moving shape points' : 'Move shape points'}</button>}
+        {selectedElement?.kind === 'corridor' && <button className="fresh-small" onClick={() => { setElementName(selectedElement.name); changeTool('corridor'); }}>Draw branch from this corridor</button>}
+        {selectedRoad && <div className="fresh-building-properties"><label className="fresh-label">SELECTED ROAD<input value={selectedRoad.name} onChange={e => { const name = e.target.value; setData(previous => ({ ...previous, roads: (previous.roads || []).map(road => road.id === selectedRoad.id ? { ...road, name } : road) })); setDirty(true); }} /></label><div className="fresh-row"><button className="fresh-small" onClick={() => { setRoadName(selectedRoad.name); changeTool('redraw-road'); }}>Redraw road</button><button className="fresh-small" onClick={deleteSelectedMapItem}>Remove road</button></div></div>}
+        {editorStep === 'roads' && <><button className="fresh-small" disabled={lookingRoads || !loaded} onClick={() => void importRoads()}>{lookingRoads ? 'Looking for roads…' : 'Import mapped roads within boundary'}</button><p className="fresh-hint">Roads connect at crossings. Place gates and entrances within 2 m of a road; review crossings and remove incorrect segments. For accessible routes, add verified path connections.</p></>}
+        {editorStep !== 'campus' && <><p className="fresh-section">TOOLS · {editorStep.toUpperCase()}</p>
+        <div className="fresh-tools">{(editorStep === 'boundary' ? [['select','Select'],['boundary','Draw boundary']] : editorStep === 'buildings' ? [['select','Select'],['building','Draw building']] : editorStep === 'roads' ? [['select','Select'],['road','Draw road'],['erase-road','Erase road segment'],['campus-gate','Campus gate'],['waypoint','Path point'],['connect','Connect path']] : editorStep === 'entrances' ? [['select','Select'],['building-entrance','Building entrance'],['connect','Connect path']] : floorId ? [['select', 'Select'], ['room', 'Draw room'], ['corridor', 'Draw corridor'], ['wall', 'Draw wall'], ['waypoint', 'Path point'], ['building-entrance', 'Building entrance'], ['room-door', 'Room door'], ['stairs', 'Stairs'], ['elevator', 'Lift'], ['ramp', 'Ramp'], ['connect', 'Connect path']] : [['select','Select']] as [Tool, string][]).map(([value, label]) => <button key={value} className={tool === value ? 'active' : ''} onClick={() => changeTool(value as Tool)}>{label}</button>)}</div></>}
+        {tool === 'building' && <><label className="fresh-label">NEW BUILDING NAME<input value={buildingName} onChange={e => setBuildingName(e.target.value)} placeholder="Building name" /></label><p className="fresh-hint">Click each building corner on the map, then finish the shape.</p><button className="fresh-primary" onClick={createBuilding}>Finish building ({draft.length})</button></>}
+        {tool === 'boundary' && <><p className="fresh-hint">Hold the left mouse button to trace, release to pause, then continue. You can also click individual corners. Finish connects the last point to the first.</p><button className="fresh-small" onClick={() => setDraft(previous => previous.slice(0, -1))} disabled={!draft.length}>Undo last point</button><button className="fresh-primary" onClick={finishBoundary}>Finish boundary ({draft.length})</button></>}
+        {(tool === 'road' || tool === 'redraw-road') && <><label className="fresh-label">ROAD NAME<input value={roadName} onChange={e => setRoadName(e.target.value)} /></label><p className="fresh-hint">{drawingMode === 'curve' ? 'Click start, control point and end.' : drawingMode === 'line' ? 'Drag a straight line or click its two ends.' : 'Hold and drag to trace a road, or click individual points.'}</p><button className="fresh-small" onClick={() => setDraft(previous => previous.slice(0, -1))} disabled={!draft.length}>Undo last point</button><button className="fresh-primary" onClick={finishRoad}>Finish road ({draft.length})</button></>}
+        {tool === 'erase-road' && <p className="fresh-hint">Click or drag over a {floorId ? 'room, corridor or wall' : 'campus road'} to remove the whole item. The background map remains unchanged.</p>}
+        {tool === 'redraw-building' && <><p className="fresh-hint">Click the new corners of {building?.name}.</p><button className="fresh-primary" onClick={finishBuildingRedraw}>Finish footprint ({draft.length})</button></>}
+        {tool === 'cut-building' && <><p className="fresh-hint">Click around the area to remove. A shape entirely inside the building makes a courtyard hole.</p><button className="fresh-primary" onClick={() => void cutBuilding()}>Cut footprint ({draft.length})</button></>}
+        {tool === 'building-section' && <><label className="fresh-label">SECTION NAME<input value={sectionName} onChange={e => setSectionName(e.target.value)} placeholder="Front or back" /></label><div className="fresh-row"><label className="fresh-label">HEIGHT (M)<input type="number" value={sectionHeight} onChange={e => setSectionHeight(e.target.value)} /></label><label className="fresh-label">FLOORS<input type="number" value={sectionFloors} onChange={e => setSectionFloors(e.target.value)} /></label></div><p className="fresh-hint">Click each corner of this section on the map.</p><button className="fresh-primary" onClick={addBuildingSection}>Finish section ({draft.length})</button></>}
+        {(['floor-outline', 'floor-add-part', 'floor-cut'] as Tool[]).includes(tool) && <><p className="fresh-hint">Click the corners of the area to {tool === 'floor-cut' ? 'remove from' : 'use for'} this floor.</p><button className="fresh-primary" onClick={() => void finishFloorOutline()}>Finish floor outline ({draft.length})</button></>}
+        {(['room', 'corridor', 'wall', 'redraw-element'] as Tool[]).includes(tool) && <>{tool !== 'redraw-element' && <label className="fresh-label">{tool === 'corridor' ? 'CORRIDOR NAME (OPTIONAL)' : 'NAME'}<input value={elementName} onChange={e => setElementName(e.target.value)} placeholder={`Name this ${tool}`} /></label>}<p className="fresh-hint">{drawingMode === 'rectangle' ? 'Drag between opposite corners or click both corners.' : drawingMode === 'curve' ? 'Click start, control point and end.' : drawingMode === 'line' ? 'Drag a straight line or click its two ends.' : tool === 'room' ? 'Click room corners or hold and drag to trace.' : 'Click points along the line, or hold and drag.'}</p><button className="fresh-primary" onClick={finishFloorElement}>Finish floor shape ({draft.length})</button></>}
+        {tool === 'corridor' && <p className="fresh-hint">Start or end on a corridor, lift, stairs, ramp or entrance. A green ring marks a nearby connection; branches connect automatically. The name is optional.</p>}
+        {(['waypoint', 'campus-gate', 'building-entrance', 'room-door', 'destination', 'stairs', 'elevator', 'ramp'] as Tool[]).includes(tool) && <label className="fresh-label">POINT NAME<input value={pointName} onChange={e => setPointName(e.target.value)} /></label>}
+        {(tool === 'campus-gate' || tool === 'building-entrance') && <label className="fresh-label">ENTRANCE TYPE<select value={entranceRole} onChange={e => setEntranceRole(e.target.value as 'main' | 'side')}><option value="main">Main entrance</option><option value="side">Side entrance</option></select></label>}
+        {tool === 'room-door' && <p className="fresh-hint">Name the door after the room, for example Mechanical Lab. It can be selected directly as a destination when connected to a corridor.</p>}
+        {tool === 'connect' && <p className="fresh-hint">Select the first point, switch maps or floors, then select its matching point. Use this to link outside and inside entrances, or matching lift, stairs, or ramp points on different floors.</p>}
+        {!['select', 'connect', 'building', 'boundary', 'road', 'redraw-road', 'erase-road', 'redraw-building', 'cut-building', 'building-section', 'floor-outline', 'floor-add-part', 'floor-cut', 'room', 'corridor', 'wall', 'redraw-element', 'plan-anchor'].includes(tool) && <p className="fresh-hint">Click the map to place a {tool.replace('-', ' ')}.</p>}
+        <p className="fresh-hint">A building entrance and a room door are different point types. Room doors cannot link directly to the campus.</p>
+        <button className="fresh-primary" disabled={!loaded || !dirty || saving} onClick={saveCampus}>{saving ? 'Saving…' : 'Save campus'}</button>
+      </>}
+      {error && <div className="fresh-alert" role="status">{error}</div>}
+      <div className="fresh-footer"><span>MAP DATA</span><strong>{currentCampusName}</strong><small>{!loaded ? 'Database unavailable' : dirty ? 'Unsaved changes' : 'Saved in the database'}</small></div>
+    </aside>
+    <main className="fresh-map-area"><div ref={container} className="fresh-map" />
+      {admin && (['boundary', 'buildings', 'roads'].includes(editorStep) || (editorStep === 'floors' && !!floorId)) && <div className="fresh-drawing-toolbar" role="toolbar" aria-label="Map drawing tools"><button title="Select map item" aria-label="Select" className={tool === 'select' ? 'active' : ''} onClick={() => changeTool('select')}><MousePointer2 size={17}/></button><button title="Freehand pencil" aria-label="Pencil" className={['room','corridor','wall','road','redraw-road','boundary','building'].includes(tool) && drawingMode === 'pencil' ? 'active' : ''} onClick={() => chooseDrawing('pencil')}><Pencil size={17}/></button><button title="Straight line" aria-label="Straight line" disabled={editorStep === 'boundary' || editorStep === 'buildings'} className={drawingMode === 'line' && ['road','redraw-road','corridor','wall'].includes(tool) ? 'active' : ''} onClick={() => chooseDrawing('line')}><Minus size={17}/></button><button title="Curve: start, control point, end" aria-label="Curve line" className={drawingMode === 'curve' && ['road','redraw-road','corridor','wall','boundary','building'].includes(tool) ? 'active' : ''} onClick={() => chooseDrawing('curve')}><Spline size={17}/></button>{(!!floorId || editorStep === 'boundary' || editorStep === 'buildings') && <button title="Draw rectangle" aria-label="Rectangle" className={drawingMode === 'rectangle' && ['room','boundary','building'].includes(tool) ? 'active' : ''} onClick={() => chooseDrawing('rectangle')}><Square size={17}/></button>}<button title="Erase a road or floor shape" aria-label="Eraser" className={tool === 'erase-road' ? 'active' : ''} onClick={() => editorStep === 'boundary' ? clearBoundary() : editorStep === 'buildings' ? removeSelectedBuilding() : changeTool('erase-road')} disabled={(editorStep === 'boundary' && !data.boundary) || (editorStep === 'buildings' && !building)}><Eraser size={17}/></button><button title="Delete selected point, road or floor shape" aria-label="Delete selected" disabled={!selectedPoint && !selectedElement && !selectedRoad && !(editorStep === 'buildings' && building)} onClick={() => editorStep === 'buildings' && building && !selectedPoint && !selectedElement && !selectedRoad ? removeSelectedBuilding() : deleteSelectedMapItem()}><Trash2 size={17}/></button></div>}
+      {admin && ['boundary', 'building', 'road', 'redraw-road', 'room', 'corridor', 'wall'].includes(tool) && <div className="fresh-drawing-actions"><button disabled={!draft.length} onClick={() => setDraft(previous => previous.slice(0, -1))}>Undo point</button><button onClick={tool === 'boundary' ? finishBoundary : tool === 'building' ? createBuilding : tool === 'road' || tool === 'redraw-road' ? finishRoad : finishFloorElement}>Finish drawing ({draft.length})</button></div>}
+      <div className="fresh-breadcrumb"><button onClick={() => { setFloorId(''); setBuildingId(''); fitCampus(); }}>{currentCampusName}</button>{building && <> <span>›</span> <button onClick={() => setFloorId('')}>{building.name}</button></>}{currentFloor && <> <span>›</span> {currentFloor.name}</>}</div>
+      <div className="fresh-controls"><button onClick={() => { setView3d(false); map.current?.easeTo({ pitch: 0, duration: 500 }); }} className={!view3d ? 'active' : ''}>2D</button><button onClick={() => { setView3d(true); map.current?.easeTo({ pitch: 50, duration: 500 }); }} className={view3d ? 'active' : ''}>3D</button></div>
+      {admin && building && !floorId && editingTransform && <div className="fresh-height-control"><label>Height <strong>{Math.round(building.sections?.length ? Math.max(...building.sections.map(s => s.height)) : building.height)} m</strong><input aria-label="Adjust building height" type="range" min="1" max="100" step="1" value={Math.min(100, building.sections?.length ? Math.max(...building.sections.map(s => s.height)) : building.height)} onChange={e => { const nextHeight = Number(e.target.value), previousHeight = building.sections?.length ? Math.max(...building.sections.map(s => s.height)) : building.height; updateBuilding({ height: nextHeight, heightEstimated: false, reviewStatus: 'draft', ...(building.sections?.length ? { sections: building.sections.map(section => ({ ...section, height: Math.max(1, Math.min(500, section.height * nextHeight / previousHeight)) })) } : {}) }); }} /></label><small>Drag center to move · drag corners to resize</small></div>}
+      {building && <div className="fresh-floor-picker"><button className={!floorId ? 'active' : ''} onClick={() => setFloorId('')}><Building2 size={15} /> Outdoor</button>{floors.map(f => <button key={f.id} className={floorId === f.id ? 'active' : ''} onClick={() => setFloorId(f.id)}><Layers size={15} /> {f.name}</button>)}</div>}
+      <div className="fresh-map-caption"><LocateFixed size={15} /> {currentFloor ? `${building?.name} · ${currentFloor.name}` : 'Campus map'} <Crosshair size={14} /></div>
+      {!floorId && showNearby && <div className="fresh-preview-status">{nearbyStatus === 'loading' ? 'Loading nearby buildings…' : nearbyStatus === 'ready' ? nearby.length ? `${nearby.length} nearby buildings · unverified` : 'No footprints found here. Draw a building in the editor.' : nearbyStatus === 'zoom' ? 'Zoom in to see nearby buildings' : <>Nearby buildings unavailable. <button onClick={() => { previewCell.current = ''; if (map.current) requestPreview.current(map.current); }}>Retry</button></>}</div>}
+      {(nearby.length > 0 || data.buildings.some(item => item.source?.startsWith('Overture Maps'))) && <div className="fresh-source-credit">Building data: <a href="https://overturemaps.org/" target="_blank" rel="noreferrer">Overture Maps Foundation</a> and <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div>}
+    </main>
+  </div>;
+}

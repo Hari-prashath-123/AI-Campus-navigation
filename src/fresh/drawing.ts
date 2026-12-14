@@ -2,9 +2,22 @@ import type { Position } from './model';
 
 export type DrawingMode = 'pencil' | 'line' | 'curve' | 'rectangle';
 
+/** Choose the drawing entity independently of the stroke style. */
+export function drawingTool(stage: string, tool: string, hasFloor: boolean, mode: DrawingMode): 'boundary' | 'building' | 'area' | 'room' | 'wall' | 'corridor' | 'road' | 'redraw-road' {
+  if (stage === 'boundary') return 'boundary';
+  if (stage === 'buildings') return 'building';
+  if (stage === 'grounds') return 'area';
+  if (hasFloor) {
+    if (mode === 'rectangle') return 'room';
+    if (tool === 'room' || tool === 'wall' || tool === 'corridor') return tool;
+    return 'corridor';
+  }
+  return tool === 'redraw-road' ? 'redraw-road' : 'road';
+}
+
 export function drawingPoints(mode: DrawingMode, points: Position[]): Position[] {
   if (mode === 'pencil') return points;
-  if (mode === 'line') return points.slice(0, 2);
+  if (mode === 'line') return points;
   if (mode === 'rectangle') {
     if (points.length < 2) return [];
     const [a, b] = points;

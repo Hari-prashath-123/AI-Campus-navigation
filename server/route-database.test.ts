@@ -20,14 +20,16 @@ async function launch() {
 afterAll(async () => { await stop(); await pool.query('DELETE FROM wayfinder.campuses WHERE id=$1', [campusId]); await pool.end(); }, 30_000);
 
 test('saved roads and corridors route through an entrance after an API restart', async () => {
-  const [building, floor, gate, outdoor, indoor, door, destination, road, corridor, lift, branch] = Array.from({ length: 11 }, () => randomUUID());
+  const [building, floor, gate, outdoor, indoor, door, destination, road, corridor, lift, branch, room, marker, roomPath] = Array.from({ length: 14 }, () => randomUUID());
   const point = (id: string, name: string, kind: Campus['points'][number]['kind'], x: number, y: number, onFloor: boolean) => ({ id, name, kind, coordinates: [78 + x * 0.00001, 10 + y * 0.00001] as [number, number], floorId: onFloor ? floor : null, buildingId: id === gate ? null : building });
   const points = [point(gate, 'Gate', 'campus-gate', 0, 0, false), point(outdoor, 'Entrance outside', 'building-entrance', 2, 2, false), point(indoor, 'Entrance inside', 'building-entrance', 0, 0, true), point(door, 'Door', 'room-door', 2, 2, true), point(destination, 'Lab', 'destination', 2, 2, true), point(lift, 'Lift', 'elevator', 4, 0.5, true)];
+  const roomDoor = { ...points[3], roomId: room };
+  points[3] = roomDoor;
   const data: Campus = {
     buildings: [{ id: building, name: 'Block', footprint: [[78,10],[78.001,10],[78.001,10.001]], height: 12 }],
     floors: [{ id: floor, buildingId: building, name: 'Ground', level: 0 }], points,
     roads: [{ id: road, name: 'Road', coordinates: [points[0].coordinates, [78, 10.00002], points[1].coordinates] }],
-    elements: [{ id: corridor, buildingId: building, floorId: floor, name: 'Hall', kind: 'corridor', coordinates: [points[2].coordinates, [78, 10.00002], points[3].coordinates] }, { id: branch, buildingId: building, floorId: floor, name: 'Hall', kind: 'corridor', coordinates: [[78, 10.00001], points[5].coordinates] }],
+    elements: [{ id: corridor, buildingId: building, floorId: floor, name: 'Hall', kind: 'corridor', coordinates: [points[2].coordinates, [78, 10.00002], points[3].coordinates] }, { id: branch, buildingId: building, floorId: floor, name: 'Hall', kind: 'corridor', coordinates: [[78, 10.00001], points[5].coordinates] }, { id: room, buildingId: building, floorId: floor, name:'Lab room', kind:'room', coordinates:[[78.00001,10.00001],[78.00007,10.00001],[78.00007,10.00007],[78.00001,10.00007]], interior:[{ id:roomPath, name:'Room route', kind:'path', coordinates:[[0.1666667,0.8333333],[0.8,0.5]] }, { id:marker, name:'Staff desk', kind:'marker', coordinates:[[0.8,0.5]] }] }],
     edges: [{ id: randomUUID(), from: outdoor, to: indoor, accessible: true }, { id: randomUUID(), from: door, to: destination, accessible: true }],
   };
   await launch();
@@ -40,5 +42,6 @@ test('saved roads and corridors route through an entrance after an API restart',
   expect(route?.some(p => p.floorId === null && p.id.startsWith('line:'))).toBe(true);
   expect(route?.some(p => p.floorId === floor && p.id.startsWith('line:'))).toBe(true);
   expect(findRoute(reloaded.data, indoor, lift)?.map(p => p.id)).toEqual(expect.arrayContaining([indoor, lift]));
+  expect(findRoute(reloaded.data, gate, `room-marker:${marker}`)?.map(p => p.id)).toEqual(expect.arrayContaining([gate, outdoor, indoor, door, `room-marker:${marker}`]));
   expect(findRoute({ ...reloaded.data, roads: [] }, gate, destination)).toBeNull();
 }, 30000);

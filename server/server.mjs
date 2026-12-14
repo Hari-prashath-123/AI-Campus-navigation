@@ -5,6 +5,7 @@ import { validateCampus } from './validation.mjs';
 import { downloadFootprints, downloadGeoJSON, parseRoadSegments, validateBounds } from './footprints.mjs';
 import { clipRoadSegments } from './roads.mjs';
 import { nearbyFootprints, nearbyVegetation, previewArea } from './preview.mjs';
+import { remapCampus } from './campus-transfer.mjs';
 
 const port = Number(process.env.PORT || 3001);
 const adminToken = process.env.WAYFINDER_ADMIN_TOKEN || '';
@@ -17,32 +18,36 @@ function authorized(req) {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 async function readBody(req) {
-  let body = '';
+  let body = ''; const decoder = new TextDecoder();
   for await (const chunk of req) {
-    body += chunk;
+    body += decoder.decode(chunk, { stream: true });
     if (body.length > 10_000_000) throw new Error('Request is too large.');
   }
+  body += decoder.decode();
+  if (body.length > 10_000_000) throw new Error('Request is too large.');
   return JSON.parse(body);
 }
 async function readCampus(client, campusId) {
-  const { rows: campus } = await client.query('SELECT revision, vegetation, ST_AsGeoJSON(boundary)::json AS boundary FROM wayfinder.campuses WHERE id=$1', [campusId]);
+  const { rows: campus } = await client.query('SELECT revision, vegetation, areas, objects, ST_AsGeoJSON(boundary)::json AS boundary FROM wayfinder.campuses WHERE id=$1', [campusId]);
   if (!campus.length) return { revision: 0, data: { boundary: null, buildings: [], floors: [], points: [], edges: [], elements: [] } };
-  const buildings = await client.query('SELECT id, name, height, floor_count AS "floorCount", source, source_date AS "sourceDate", height_estimated AS "heightEstimated", review_status AS "reviewStatus", ST_AsGeoJSON(footprint)::json AS geometry FROM wayfinder.buildings WHERE campus_id=$1', [campusId]);
+  const buildings = await client.query('SELECT id, name, height, floor_count AS "floorCount", source, source_date AS "sourceDate", height_estimated AS "heightEstimated", review_status AS "reviewStatus", skin, color, skin_pattern AS "skinPattern", model, ST_AsGeoJSON(footprint)::json AS geometry FROM wayfinder.buildings WHERE campus_id=$1', [campusId]);
   const sections = await client.query('SELECT id, building_id AS "buildingId", name, height, floor_count AS "floorCount", ST_AsGeoJSON(footprint)::json AS geometry FROM wayfinder.building_sections WHERE campus_id=$1', [campusId]);
   const floors = await client.query('SELECT id, building_id AS "buildingId", name, level, plan, ST_AsGeoJSON(outline)::json AS outline FROM wayfinder.floors WHERE campus_id=$1', [campusId]);
-  const points = await client.query('SELECT id, building_id AS "buildingId", floor_id AS "floorId", name, kind, entrance_role AS "entranceRole", ST_X(location) AS x, ST_Y(location) AS y FROM wayfinder.points WHERE campus_id=$1', [campusId]);
+  const points = await client.query('SELECT id, building_id AS "buildingId", floor_id AS "floorId", name, kind, entrance_role AS "entranceRole", room_id AS "roomId", stair_design AS "stairDesign", ST_X(location) AS x, ST_Y(location) AS y FROM wayfinder.points WHERE campus_id=$1', [campusId]);
   const roads = await client.query('SELECT id,name,source_id AS "sourceId",ST_AsGeoJSON(geometry)::json AS geometry FROM wayfinder.campus_roads WHERE campus_id=$1', [campusId]);
   const edges = await client.query('SELECT id, source_id AS "from", target_id AS "to", accessible FROM wayfinder.edges WHERE campus_id=$1', [campusId]);
-  const elements = await client.query('SELECT id, building_id AS "buildingId", floor_id AS "floorId", name, kind, ST_AsGeoJSON(geometry)::json AS geometry FROM wayfinder.floor_elements WHERE campus_id=$1', [campusId]);
+  const elements = await client.query('SELECT id, building_id AS "buildingId", floor_id AS "floorId", name, kind, interior, ST_AsGeoJSON(geometry)::json AS geometry FROM wayfinder.floor_elements WHERE campus_id=$1', [campusId]);
   return { revision: Number(campus[0].revision), data: {
     boundary: campus[0].boundary ? campus[0].boundary.coordinates[0].slice(0, -1) : null,
     ...(campus[0].vegetation.length ? { vegetation: campus[0].vegetation } : {}),
-    buildings: buildings.rows.map(({ geometry, ...b }) => { const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates; const parts = sections.rows.filter(s => s.buildingId === b.id).map(({ buildingId: _buildingId, ...section }) => section); return { ...b, footprint: polygons[0][0].slice(0, -1), ...(geometry.type === 'MultiPolygon' || polygons[0].length > 1 ? { geometry } : {}), ...(parts.length ? { sections: parts } : {}) }; }),
+    ...(campus[0].areas.length ? { areas: campus[0].areas } : {}),
+    ...(campus[0].objects.length ? { objects: campus[0].objects } : {}),
+    buildings: buildings.rows.map(({ geometry, skin, color, skinPattern, model, ...b }) => { const polygons = geometry.type === 'Polygon' ? [geometry.coordinates] : geometry.coordinates; const parts = sections.rows.filter(s => s.buildingId === b.id).map(({ buildingId: _buildingId, ...section }) => section); return { ...b, ...(skin ? { skin } : {}), ...(color ? { color } : {}), ...(skinPattern ? { skinPattern } : {}), ...(model ? { model } : {}), footprint: polygons[0][0].slice(0, -1), ...(geometry.type === 'MultiPolygon' || polygons[0].length > 1 ? { geometry } : {}), ...(parts.length ? { sections: parts } : {}) }; }),
     floors: floors.rows.map(({ plan, outline, ...floor }) => ({ ...floor, ...(plan ? { plan } : {}), ...(outline ? { outline } : {}) })),
-    points: points.rows.map(({ x, y, entranceRole, ...p }) => ({ ...p, ...(entranceRole ? { entranceRole } : {}), coordinates: [x, y] })),
+    points: points.rows.map(({ x, y, entranceRole, roomId, stairDesign, ...p }) => ({ ...p, ...(entranceRole ? { entranceRole } : {}), ...(roomId ? { roomId } : {}), ...(stairDesign ? { stairDesign } : {}), coordinates: [x, y] })),
     ...(roads.rows.length ? { roads: roads.rows.map(({ geometry, sourceId, ...road }) => ({ ...road, ...(sourceId ? { sourceId } : {}), coordinates: geometry.coordinates })) } : {}),
     edges: edges.rows,
-    elements: elements.rows.map(({ geometry, ...element }) => ({ ...element, coordinates: element.kind === 'room' ? geometry.coordinates[0].slice(0, -1) : geometry.coordinates })),
+    elements: elements.rows.map(({ geometry, interior, ...element }) => ({ ...element, ...(interior ? { interior } : {}), coordinates: element.kind === 'room' ? geometry.coordinates[0].slice(0, -1) : geometry.coordinates })),
   } };
 }
 const server = http.createServer(async (req, res) => {
@@ -109,14 +114,15 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, result);
     } catch (error) { return send(res, 400, { error: error.message || 'Footprint lookup failed.' }); }
   }
-  if (requestUrl.pathname !== '/api/campus') return send(res, 404, { error: 'Not found.' });
-  const campusId = requestUrl.searchParams.get('id') || defaultCampusId;
+  const importing = requestUrl.pathname === '/api/campus-import' && req.method === 'POST';
+  if (requestUrl.pathname !== '/api/campus' && !importing) return send(res, 404, { error: 'Not found.' });
+  const campusId = importing ? randomUUID() : requestUrl.searchParams.get('id') || defaultCampusId;
   if (!/^[A-Za-z0-9-]{1,100}$/.test(campusId)) return send(res, 400, { error: 'Invalid campus.' });
-  if (req.method !== 'GET' && req.method !== 'PUT') return send(res, 405, { error: 'Method not allowed.' });
-  if (req.method === 'PUT' && !authorized(req)) return send(res, 401, { error: 'A valid administrator token is required.' });
+  if (req.method !== 'GET' && req.method !== 'PUT' && !importing) return send(res, 405, { error: 'Method not allowed.' });
+  if ((req.method === 'PUT' || importing) && !authorized(req)) return send(res, 401, { error: 'A valid administrator token is required.' });
   let body;
-  if (req.method === 'PUT') {
-    try { body = await readBody(req); validateCampus(body.data); if (!Number.isSafeInteger(body.revision) || body.revision < 0) throw new Error('Invalid revision.'); }
+  if (req.method === 'PUT' || importing) {
+    try { body = await readBody(req); if (importing) { if (body.format !== 'wayfinder-campus' || body.version !== 1 || typeof body.name !== 'string' || !body.name.trim() || body.name.length > 200) throw new Error('Not a supported Wayfinder campus file.'); validateCampus(body.data); body = { revision: 0, name: body.name.trim(), data: remapCampus(body.data) }; } validateCampus(body.data); if (!Number.isSafeInteger(body.revision) || body.revision < 0) throw new Error('Invalid revision.'); }
     catch (error) { return send(res, 400, { error: error.message || 'Invalid request.' }); }
   }
   let client;
@@ -128,20 +134,36 @@ const server = http.createServer(async (req, res) => {
       await client.query('COMMIT');
       return send(res, 200, result);
     }
-    await client.query("INSERT INTO wayfinder.campuses(id,name) VALUES($1,'Campus') ON CONFLICT (id) DO NOTHING", [campusId]);
+    await client.query('INSERT INTO wayfinder.campuses(id,name) VALUES($1,$2) ON CONFLICT (id) DO NOTHING', [campusId, importing ? body.name : 'Campus']);
     const current = await client.query('SELECT revision FROM wayfinder.campuses WHERE id=$1 FOR UPDATE', [campusId]);
     if (Number(current.rows[0].revision) !== body.revision) { await client.query('ROLLBACK'); return send(res, 409, { error: 'The campus was changed elsewhere. Reload before saving.' }); }
     const roomCount = await client.query('SELECT count(*)::int AS count FROM wayfinder.rooms WHERE campus_id=$1', [campusId]);
     if (roomCount.rows[0].count > 0) { await client.query('ROLLBACK'); return send(res, 409, { error: 'This editor cannot yet safely save campuses with room records.' }); }
     if (!Array.isArray(body.data.elements)) { const existing = await client.query('SELECT count(*)::int AS count FROM wayfinder.floor_elements WHERE campus_id=$1', [campusId]); if (existing.rows[0].count) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect existing floor plans.' }); } }
+    const existingInteriors = await client.query('SELECT id FROM wayfinder.floor_elements WHERE campus_id=$1 AND interior IS NOT NULL', [campusId]);
+    if (existingInteriors.rows.some(row => { const element = (body.data.elements || []).find(item => item.id === row.id); return element && !Object.hasOwn(element, 'interior'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect room interiors.' }); }
     const existingSections = await client.query('SELECT DISTINCT building_id FROM wayfinder.building_sections WHERE campus_id=$1', [campusId]);
     if (existingSections.rows.some(row => { const b = body.data.buildings.find(item => item.id === row.building_id); return b && !Array.isArray(b.sections); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect building sections.' }); }
     const existingFloorData = await client.query('SELECT id, plan IS NOT NULL AS has_plan, outline IS NOT NULL AS has_outline FROM wayfinder.floors WHERE campus_id=$1 AND (plan IS NOT NULL OR outline IS NOT NULL)', [campusId]);
     if (existingFloorData.rows.some(row => { const f = body.data.floors.find(item => item.id === row.id); return f && ((row.has_plan && !Object.hasOwn(f, 'plan')) || (row.has_outline && !Object.hasOwn(f, 'outline'))); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect floor layouts.' }); }
     if (!Array.isArray(body.data.vegetation)) { const existing = await client.query('SELECT jsonb_array_length(vegetation) AS count FROM wayfinder.campuses WHERE id=$1', [campusId]); if (existing.rows[0].count) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect campus vegetation.' }); } }
     if (!Array.isArray(body.data.roads)) { const existing = await client.query('SELECT count(*)::int AS count FROM wayfinder.campus_roads WHERE campus_id=$1', [campusId]); if (existing.rows[0].count) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect campus roads.' }); } }
+    if (!Array.isArray(body.data.areas)) { const existing = await client.query('SELECT jsonb_array_length(areas) AS count FROM wayfinder.campuses WHERE id=$1', [campusId]); if (existing.rows[0].count) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect campus areas.' }); } }
+    if (!Array.isArray(body.data.objects)) { const existing = await client.query('SELECT jsonb_array_length(objects) AS count FROM wayfinder.campuses WHERE id=$1', [campusId]); if (existing.rows[0].count) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect 3D objects.' }); } }
+    const existingPatterns = await client.query('SELECT id FROM wayfinder.buildings WHERE campus_id=$1 AND skin_pattern IS NOT NULL', [campusId]);
+    if (existingPatterns.rows.some(row => { const b = body.data.buildings.find(item => item.id === row.id); return b && !Object.hasOwn(b, 'skinPattern'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect building materials.' }); }
+    const existingSkins = await client.query('SELECT id FROM wayfinder.buildings WHERE campus_id=$1 AND skin IS NOT NULL', [campusId]);
+    if (existingSkins.rows.some(row => { const b = body.data.buildings.find(item => item.id === row.id); return b && !Object.hasOwn(b, 'skin'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect building appearances.' }); }
+    const existingColors = await client.query('SELECT id FROM wayfinder.buildings WHERE campus_id=$1 AND color IS NOT NULL', [campusId]);
+    if (existingColors.rows.some(row => { const b = body.data.buildings.find(item => item.id === row.id); return b && !Object.hasOwn(b, 'color'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect building colours.' }); }
+    const existingModels = await client.query('SELECT id FROM wayfinder.buildings WHERE campus_id=$1 AND model IS NOT NULL', [campusId]);
+    if (existingModels.rows.some(row => { const b = body.data.buildings.find(item => item.id === row.id); return b && !Object.hasOwn(b, 'model'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect building models.' }); }
     const existingEntrances = await client.query('SELECT id FROM wayfinder.points WHERE campus_id=$1 AND entrance_role IS NOT NULL', [campusId]);
     if (existingEntrances.rows.some(row => { const p = body.data.points.find(item => item.id === row.id); return p && !Object.hasOwn(p, 'entranceRole'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect entrance types.' }); }
+    const existingDoors = await client.query('SELECT id FROM wayfinder.points WHERE campus_id=$1 AND room_id IS NOT NULL', [campusId]);
+    if (existingDoors.rows.some(row => { const p = body.data.points.find(item => item.id === row.id); return p && !Object.hasOwn(p, 'roomId'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect room-door links.' }); }
+    const existingStairs = await client.query('SELECT id FROM wayfinder.points WHERE campus_id=$1 AND stair_design IS NOT NULL', [campusId]);
+    if (existingStairs.rows.some(row => { const p = body.data.points.find(item => item.id === row.id); return p && !Object.hasOwn(p, 'stairDesign'); })) { await client.query('ROLLBACK'); return send(res, 409, { error: 'Reload the editor before saving to protect stair designs.' }); }
     // The complete workspace is saved as one revision, atomically. Foreign-key
     // cascades only affect this new application's campus, never legacy tables.
     await client.query('DELETE FROM wayfinder.edges WHERE campus_id=$1', [campusId]);
@@ -151,11 +173,11 @@ const server = http.createServer(async (req, res) => {
     await client.query('DELETE FROM wayfinder.rooms WHERE campus_id=$1', [campusId]);
     await client.query('DELETE FROM wayfinder.floors WHERE campus_id=$1', [campusId]);
     await client.query('DELETE FROM wayfinder.buildings WHERE campus_id=$1', [campusId]);
-    for (const b of body.data.buildings) await client.query('INSERT INTO wayfinder.buildings(id,campus_id,name,height,footprint,source,review_status,source_date,height_estimated,floor_count) VALUES($1,$2,$3,$4,ST_SetSRID(ST_GeomFromGeoJSON($5),4326),$6,$7,$8,$9,$10)', [b.id, campusId, b.name, b.height, JSON.stringify(b.geometry || { type: 'Polygon', coordinates: [[...b.footprint, b.footprint[0]]] }), b.source || 'manual', b.reviewStatus || 'draft', b.sourceDate || null, b.heightEstimated ?? true, b.floorCount ?? null]);
+    for (const b of body.data.buildings) await client.query('INSERT INTO wayfinder.buildings(id,campus_id,name,height,footprint,source,review_status,source_date,height_estimated,floor_count,skin,color,model,skin_pattern) VALUES($1,$2,$3,$4,ST_SetSRID(ST_GeomFromGeoJSON($5),4326),$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14)', [b.id, campusId, b.name, b.height, JSON.stringify(b.geometry || { type: 'Polygon', coordinates: [[...b.footprint, b.footprint[0]]] }), b.source || 'manual', b.reviewStatus || 'draft', b.sourceDate || null, b.heightEstimated ?? true, b.floorCount ?? null, b.skin || null, b.color || null, b.model ? JSON.stringify(b.model) : null, b.skinPattern || null]);
     for (const b of body.data.buildings) for (const section of b.sections || []) await client.query('INSERT INTO wayfinder.building_sections(id,campus_id,building_id,name,height,floor_count,footprint) VALUES($1,$2,$3,$4,$5,$6,ST_SetSRID(ST_GeomFromGeoJSON($7),4326))', [section.id, campusId, b.id, section.name, section.height, section.floorCount ?? null, JSON.stringify(section.geometry)]);
     for (const f of body.data.floors) await client.query('INSERT INTO wayfinder.floors(id,campus_id,building_id,name,level,plan,outline) VALUES($1,$2,$3,$4,$5,$6,CASE WHEN $7::text IS NULL THEN NULL ELSE ST_SetSRID(ST_GeomFromGeoJSON($7),4326) END)', [f.id, campusId, f.buildingId, f.name, f.level, f.plan ? JSON.stringify(f.plan) : null, f.outline ? JSON.stringify(f.outline) : null]);
-    for (const e of body.data.elements || []) await client.query('INSERT INTO wayfinder.floor_elements(id,campus_id,building_id,floor_id,name,kind,geometry) VALUES($1,$2,$3,$4,$5,$6,ST_SetSRID(ST_GeomFromGeoJSON($7),4326))', [e.id, campusId, e.buildingId, e.floorId, e.name, e.kind, JSON.stringify(e.kind === 'room' ? { type: 'Polygon', coordinates: [[...e.coordinates, e.coordinates[0]]] } : { type: 'LineString', coordinates: e.coordinates })]);
-    for (const p of body.data.points) await client.query('INSERT INTO wayfinder.points(id,campus_id,building_id,floor_id,name,kind,location,entrance_role) VALUES($1,$2,$3,$4,$5,$6,ST_SetSRID(ST_MakePoint($7,$8),4326),$9)', [p.id, campusId, p.buildingId || null, p.floorId || null, p.name, p.kind, ...p.coordinates, p.entranceRole || null]);
+    for (const e of body.data.elements || []) await client.query('INSERT INTO wayfinder.floor_elements(id,campus_id,building_id,floor_id,name,kind,geometry,interior) VALUES($1,$2,$3,$4,$5,$6,ST_SetSRID(ST_GeomFromGeoJSON($7),4326),$8)', [e.id, campusId, e.buildingId, e.floorId, e.name, e.kind, JSON.stringify(e.kind === 'room' ? { type: 'Polygon', coordinates: [[...e.coordinates, e.coordinates[0]]] } : { type: 'LineString', coordinates: e.coordinates }), e.interior ? JSON.stringify(e.interior) : null]);
+    for (const p of body.data.points) await client.query('INSERT INTO wayfinder.points(id,campus_id,building_id,floor_id,name,kind,location,entrance_role,room_id,stair_design) VALUES($1,$2,$3,$4,$5,$6,ST_SetSRID(ST_MakePoint($7,$8),4326),$9,$10,$11::jsonb)', [p.id, campusId, p.buildingId || null, p.floorId || null, p.name, p.kind, ...p.coordinates, p.entranceRole || null, p.roomId || null, p.stairDesign ? JSON.stringify(p.stairDesign) : null]);
     for (const road of body.data.roads || []) await client.query('INSERT INTO wayfinder.campus_roads(id,campus_id,name,geometry,source_id) VALUES($1,$2,$3,ST_SetSRID(ST_GeomFromGeoJSON($4),4326),$5)', [road.id, campusId, road.name, JSON.stringify({ type: 'LineString', coordinates: road.coordinates }), road.sourceId || null]);
     for (const e of body.data.edges) await client.query('INSERT INTO wayfinder.edges(id,campus_id,source_id,target_id,accessible) VALUES($1,$2,$3,$4,$5)', [e.id, campusId, e.from, e.to, e.accessible]);
     const boundary = body.data.boundary ? JSON.stringify({ type: 'Polygon', coordinates: [[...body.data.boundary, body.data.boundary[0]]] }) : null;
@@ -163,9 +185,13 @@ const server = http.createServer(async (req, res) => {
       const geometry = await client.query('SELECT ST_IsValid(ST_SetSRID(ST_GeomFromGeoJSON($1),4326)) AS valid', [boundary]);
       if (!geometry.rows[0].valid) { const invalid = new Error('Campus boundary crosses itself or is not a valid polygon. Redraw it before saving.'); invalid.code = 'INVALID_BOUNDARY'; throw invalid; }
     }
-    const updated = await client.query('UPDATE wayfinder.campuses SET revision=revision+1, boundary=CASE WHEN $2::text IS NULL THEN NULL ELSE ST_SetSRID(ST_GeomFromGeoJSON($2),4326) END, vegetation=$3::jsonb WHERE id=$1 RETURNING revision', [campusId, boundary, JSON.stringify(body.data.vegetation || [])]);
+    for (const area of body.data.areas || []) {
+      const check = await client.query('SELECT ST_IsValid(ST_SetSRID(ST_GeomFromGeoJSON($1),4326)) AS valid', [JSON.stringify({ type: 'Polygon', coordinates: [[...area.coordinates, area.coordinates[0]]] })]);
+      if (!check.rows[0].valid) { const invalid = new Error(`The ${area.name} area crosses itself. Redraw it before saving.`); invalid.code = 'INVALID_BOUNDARY'; throw invalid; }
+    }
+    const updated = await client.query('UPDATE wayfinder.campuses SET revision=revision+1, boundary=CASE WHEN $2::text IS NULL THEN NULL ELSE ST_SetSRID(ST_GeomFromGeoJSON($2),4326) END, vegetation=$3::jsonb, areas=$4::jsonb, objects=$5::jsonb WHERE id=$1 RETURNING revision', [campusId, boundary, JSON.stringify(body.data.vegetation || []), JSON.stringify(body.data.areas || []), JSON.stringify(body.data.objects || [])]);
     await client.query('COMMIT');
-    return send(res, 200, { revision: Number(updated.rows[0].revision) });
+    return send(res, importing ? 201 : 200, { ...(importing ? { id: campusId, name: body.name } : {}), revision: Number(updated.rows[0].revision) });
   } catch (error) {
     if (client) await client.query('ROLLBACK').catch(() => {});
     console.error('Database request failed:', error.message);

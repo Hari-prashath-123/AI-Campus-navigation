@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { connectionError, findRoute, removeBuilding, type Campus, type Point } from './model';
+import { connectionError, findRoute, removeBuilding, routeFailureMessage, type Campus, type Point } from './model';
 
 const point = (id: string, kind: Point['kind'], floorId: string | null, buildingId: string | null, x: number): Point => ({
   id, kind, floorId, buildingId, name: id, coordinates: [78.74 + x / 100000, 10.93],
@@ -33,6 +33,13 @@ describe('fresh navigation graph', () => {
     const inaccessible = { ...campus, edges: edges.map((e, i) => ({ ...e, accessible: i !== 2 })) };
     expect(findRoute(inaccessible, 'gate', 'lab')).not.toBeNull();
     expect(findRoute(inaccessible, 'gate', 'lab', true)).toBeNull();
+    expect(routeFailureMessage(inaccessible, 'gate', 'lab', true)).toMatch(/verified as accessible/);
+  });
+
+  it('identifies a disconnected destination rather than inventing a route', () => {
+    const disconnected = { ...campus, edges: edges.filter(edge => edge.to !== room.id) };
+    expect(findRoute(disconnected, 'gate', 'lab')).toBeNull();
+    expect(routeFailureMessage(disconnected, 'gate', 'lab')).toMatch(/Destination “lab” is not connected to a corridor/);
   });
 });
 
@@ -124,9 +131,11 @@ describe('connecting entrances and room doors', () => {
     expect(findRoute(data, outside.id, door.id)?.map(p => p.id)).toEqual(expect.arrayContaining([outside.id, inside.id, door.id]));
     expect(findRoute(data, outside.id, door.id, true)).toBeNull();
   });
-  it('does not guess when entrances are ambiguous, mismatched, distant, or on an upper floor', () => {
+  it('does not pair ambiguous entrances, and uses the outdoor doorway itself for a different role', () => {
     expect(findRoute({ ...data, points: [...data.points, { ...inside, id: 'duplicate' }] }, outside.id, door.id)).toBeNull();
-    expect(findRoute({ ...data, points: data.points.map(p => p.id === inside.id ? { ...p, entranceRole: 'side' } : p) }, outside.id, door.id)).toBeNull();
+    const differentRole = findRoute({ ...data, points: data.points.map(p => p.id === inside.id ? { ...p, entranceRole: 'side' } : p) }, outside.id, door.id);
+    expect(differentRole?.map(p => p.id)).toContain('mirror:outside');
+    expect(differentRole?.map(p => p.id)).not.toContain(inside.id);
     expect(findRoute({ ...data, floors: [{ ...data.floors[0], level: 1 }] }, outside.id, door.id)).toBeNull();
     expect(findRoute({ ...data, points: data.points.map(p => p.id === outside.id ? { ...p, coordinates: [78.001, 10] } : p) }, outside.id, door.id)).toBeNull();
   });
@@ -135,11 +144,45 @@ describe('connecting entrances and room doors', () => {
     expect(findRoute({ ...data, points: [...data.points, other], edges: [{ id: 'manual', from: outside.id, to: inside.id, accessible: true }] }, outside.id, door.id)).not.toBeNull();
   });
   it('does not automatically connect a room door outdoors', () => {
-    expect(findRoute({ ...data, points: [outside, door], edges: [{ id: 'bad', from: outside.id, to: door.id, accessible: true }] }, outside.id, door.id)).toBeNull();
+    expect(findRoute({ ...data, points: [outside, door], elements: [], edges: [{ id: 'bad', from: outside.id, to: door.id, accessible: true }] }, outside.id, door.id)).toBeNull();
   });
   it('routes after an old room destination is converted to a corridor-connected room door', () => {
     const old = { ...door, kind: 'destination' as const };
     expect(findRoute({ ...data, points: [outside, inside, old] }, outside.id, old.id)).toBeNull();
     expect(findRoute({ ...data, points: [outside, inside, { ...old, kind: 'room-door' }] }, outside.id, old.id)).not.toBeNull();
+  });
+});
+
+describe('routes across buildings and floors', () => {
+  const pts: Point[] = [
+    point('room-a', 'room-door', 'a0', 'a', 0),
+    point('inside-a', 'building-entrance', 'a0', 'a', 1),
+    point('outside-a', 'building-entrance', null, 'a', 1),
+    point('outside-b', 'building-entrance', null, 'b', 10),
+    point('inside-b', 'building-entrance', 'b0', 'b', 10),
+    point('stairs-b0', 'stairs', 'b0', 'b', 11),
+    point('stairs-b1', 'stairs', 'b1', 'b', 11),
+    point('lift-b0', 'elevator', 'b0', 'b', 12),
+    point('lift-b1', 'elevator', 'b1', 'b', 12),
+    point('room-b', 'room-door', 'b1', 'b', 13),
+  ];
+  const pairs = [['room-a','inside-a'], ['inside-a','outside-a'], ['outside-a','outside-b'], ['outside-b','inside-b'], ['inside-b','stairs-b0'], ['stairs-b0','stairs-b1'], ['stairs-b1','room-b'], ['inside-b','lift-b0'], ['lift-b0','lift-b1'], ['lift-b1','room-b']];
+  const data: Campus = { buildings: [], floors: [], points: pts, edges: pairs.map(([from,to], i) => ({ id: String(i), from, to, accessible: true })) };
+
+  it('routes through both entrances and a floor connector in either direction', () => {
+    for (const [from, to] of [['room-a', 'room-b'], ['room-b', 'room-a']]) {
+      const route = findRoute(data, from, to);
+      expect(route?.map(p => p.id)).toEqual(expect.arrayContaining(['inside-a', 'outside-a', 'outside-b', 'inside-b']));
+      expect(route?.some(p => p.id === 'stairs-b1' || p.id === 'lift-b1')).toBe(true);
+    }
+  });
+  it('uses the lift rather than stairs when an accessible route is requested', () => {
+    const route = findRoute(data, 'room-a', 'room-b', true);
+    expect(route?.map(p => p.id)).toEqual(expect.arrayContaining(['lift-b0', 'lift-b1']));
+    expect(route?.some(p => p.kind === 'stairs')).toBe(false);
+    expect(findRoute({ ...data, edges: data.edges.filter(edge => edge.from !== 'lift-b0' || edge.to !== 'lift-b1') }, 'room-a', 'room-b', true)).toBeNull();
+  });
+  it('does not bridge a missing outdoor connection between buildings', () => {
+    expect(findRoute({ ...data, edges: data.edges.filter(edge => edge.from !== 'outside-a' || edge.to !== 'outside-b') }, 'room-a', 'room-b')).toBeNull();
   });
 });

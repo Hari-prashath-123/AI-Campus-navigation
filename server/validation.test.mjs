@@ -27,12 +27,29 @@ test('validates optional floor counts', () => {
     assert.throws(() => validateCampus(data), /building/i);
   }
 });
+test('accepts six digit building colours and rejects invalid values', () => {
+  const data = make();
+  data.buildings[0].color = '#123abc';
+  assert.doesNotThrow(() => validateCampus(data));
+  data.buildings[0].color = 'red';
+  assert.throws(() => validateCampus(data), /building color/i);
+});
 test('floor layouts must belong to the correct building and floor', () => {
   const data = make();
   data.elements = [{ id: randomUUID(), buildingId: data.buildings[0].id, floorId: data.floors[0].id, name: 'Lab', kind: 'room', coordinates: [[78,10], [78.001,10], [78,10.001]] }];
   assert.doesNotThrow(() => validateCampus(data));
   data.elements[0].buildingId = randomUUID();
   assert.throws(() => validateCampus(data), /floor element/i);
+});
+test('room interiors accept valid walls and markers and reject invalid references or coordinates', () => {
+  const data = make();
+  data.elements = [{ id: randomUUID(), buildingId: data.buildings[0].id, floorId: data.floors[0].id, name: 'Lab', kind: 'room', coordinates: [[78,10], [78.001,10], [78,10.001]], interior: [{ id: randomUUID(), kind: 'marker', name: 'Staff', coordinates: [[0.2,0.3]] }, { id: randomUUID(), kind: 'wall', name: 'Partition', coordinates: [[0.1,0.1],[0.4,0.1]] }] }];
+  assert.doesNotThrow(() => validateCampus(data));
+  data.elements[0].interior[0].coordinates = [[1.5, 0.3]];
+  assert.throws(() => validateCampus(data), /room interior item/i);
+  data.elements[0].interior[0].coordinates = [[0.2, 0.3]];
+  data.elements[0].interior[1].id = data.points[0].id;
+  assert.throws(() => validateCampus(data), /room interior item/i);
 });
 test('floor reference requires a valid image and noncrossing corners', () => {
   const data = make();

@@ -2,6 +2,7 @@ import type { Campus, Edge, Point, Position } from './model';
 import { mirroredEntrances } from './entrance-mirrors';
 import { roomMarkers, roomPosition } from './room-geometry';
 import { roomForDoor } from './room-destinations';
+import { verticalMirrors } from './vertical-mirrors';
 
 // Geometry remains the source of truth. These nodes are transient and are rebuilt
 // for each route, so editing or erasing a line cannot leave old graph edges behind.
@@ -12,7 +13,7 @@ const key = (p: Position, floor: string | null) => `${floor || 'outdoor'}:${p[0]
 const interpolate = (a: Position, b: Position, t: number): Position => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
 const cross = (ax: number, ay: number, bx: number, by: number) => ax * by - ay * bx;
 
-export function lineGraph(data: Campus): { points: Point[]; edges: Edge[] } {
+export function lineGraph(data: Campus, carOnly = false): { points: Point[]; edges: Edge[] } {
   const segments: Segment[] = [];
   const addLine = (coordinates: Position[], floorId: string | null, buildingId: string | null, name: string, lineId: string, roomId: string | null = null) => {
     for (let i = 1; i < coordinates.length; i++) {
@@ -28,8 +29,11 @@ export function lineGraph(data: Campus): { points: Point[]; edges: Edge[] } {
   const points = new Map<string, Point>();
   const edges: Edge[] = [];
   const mirrors = mirroredEntrances(data);
+  const vertical = verticalMirrors(data);
   const markers = roomMarkers(data.elements || []);
   for (const marker of markers) points.set(marker.id, marker);
+  for (const point of vertical.points) points.set(point.id, point);
+  edges.push(...vertical.edges);
   for (const pair of mirrors) { points.set(pair.inside.id, pair.inside); edges.push({ id: `mirror-edge:${pair.outside.id}`, from: pair.outside.id, to: pair.inside.id, accessible: false }); }
   const cut = (s: Segment, t: number, position: Position) => {
     const id = `line:${key(position, s.floorId)}:${s.roomId || 'public'}`;
@@ -107,7 +111,7 @@ export function lineGraph(data: Campus): { points: Point[]; edges: Edge[] } {
   }
   // Join a declared point only to the nearest line in its own view. A short
   // connector accommodates mouse placement but never jumps across a floor.
-  for (const p of [...data.points, ...mirrors.map(pair => pair.inside), ...markers]) {
+  for (const p of [...data.points, ...mirrors.map(pair => pair.inside), ...vertical.points, ...markers]) {
     // A room destination must be explicitly connected through its door; proximity
     // to a corridor alone does not prove that a wall can be crossed.
     if (p.kind === 'destination') {
@@ -122,6 +126,10 @@ export function lineGraph(data: Campus): { points: Point[]; edges: Edge[] } {
       if (nearest) edges.push({ id: `door-anchor:${p.id}`, from: p.id, to: nearest.point.id, accessible: false });
       continue;
     }
+    // Outdoor-area access points are attached to their nearest road even when
+    // the point is outside the normal two-metre placement tolerance. The
+    // inferred straight connector is not verified accessible.
+    const areaAccess = !p.floorId && p.kind === 'waypoint' && (data.areas || []).some(area => area.name.trim().toLocaleLowerCase() === p.name.trim().toLocaleLowerCase());
     const pointRoom = p.kind === 'room-door' ? roomForDoor(data, p)?.id || null : p.id.startsWith('room-marker:') ? p.roomId || null : null;
     const bestByScope = new Map<string, { segment: Segment; t: number; position: Position; metres: number }>();
     const lonScale = Math.cos(p.coordinates[1] * Math.PI / 180) * METRES;
@@ -134,7 +142,7 @@ export function lineGraph(data: Campus): { points: Point[]; edges: Edge[] } {
       const t = Math.max(0, Math.min(1, (px * dx + py * dy) / (dx * dx + dy * dy)));
       const metres = Math.hypot(px - t * dx, py - t * dy);
       const scope = s.roomId || 'public', best = bestByScope.get(scope);
-      if (metres <= 2 && (!best || metres < best.metres)) bestByScope.set(scope, { segment: s, t, position: interpolate(s.a, s.b, t), metres });
+      if (((areaAccess && !carOnly) || metres <= 2) && (!best || metres < best.metres)) bestByScope.set(scope, { segment: s, t, position: interpolate(s.a, s.b, t), metres });
     }
     for (const [scope, best] of bestByScope) edges.push({ id: `anchor:${p.id}:${scope}`, from: p.id, to: cut(best.segment, best.t, best.position), accessible: false });
   }

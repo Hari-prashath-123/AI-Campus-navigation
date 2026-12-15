@@ -40,20 +40,20 @@ const stop = child => new Promise(resolve => {
 test('empty database, protected save, reload, and API restart', async () => {
   const port = await reservePort();
   const url = `http://127.0.0.1:${port}/api/campus`;
-  const building = randomUUID(), floor = randomUUID(), secondBuilding = randomUUID(), secondFloor = randomUUID(), upperFloor = randomUUID(), entranceOutside = randomUUID(), entranceInside = randomUUID(), door = randomUUID(), edge = randomUUID(), roomId = randomUUID();
+  const building = randomUUID(), floor = randomUUID(), secondBuilding = randomUUID(), secondFloor = randomUUID(), upperFloor = randomUUID(), entranceOutside = randomUUID(), entranceInside = randomUUID(), door = randomUUID(), edge = randomUUID(), roomId = randomUUID(), stairId = randomUUID();
   const data = {
     boundary: [[78.69, 10.89], [78.71, 10.89], [78.71, 10.91], [78.69, 10.91]],
     buildings: [{ id: building, name: 'Test building', footprint: [[78.7, 10.9], [78.701, 10.9], [78.701, 10.901]], height: 12, floorCount: 3, source: 'manual', sourceDate: '2026-01-01T00:00:00.000Z', heightEstimated: true, reviewStatus: 'draft', sections: [{ id: randomUUID(), name: 'Front', height: 12, floorCount: 4, geometry: { type: 'Polygon', coordinates: [[[78.7,10.9],[78.701,10.9],[78.701,10.901],[78.7,10.9]]] } }, { id: randomUUID(), name: 'Back', height: 15, floorCount: 5, geometry: { type: 'Polygon', coordinates: [[[78.701,10.9],[78.702,10.9],[78.702,10.901],[78.701,10.9]]] } }] }, { id: secondBuilding, name: 'Second block', footprint: [[78.71, 10.9], [78.711, 10.9], [78.711, 10.901]], height: 9, floorCount: null, source: 'manual', sourceDate: null, heightEstimated: true, reviewStatus: 'draft' }],
-    floors: [{ id: floor, buildingId: building, name: 'Ground', level: 0, plan: { image: 'data:image/png;base64,iVBORw0KGgo=', corners: [[78.7,10.904], [78.704,10.904], [78.704,10.9], [78.7,10.9]] } }, { id: upperFloor, buildingId: building, name: 'First floor', level: 1, outline: { type: 'Polygon', coordinates: [[[78.7,10.9],[78.701,10.9],[78.701,10.901],[78.7,10.9]]] } }, { id: secondFloor, buildingId: secondBuilding, name: 'Other ground', level: 0 }],
+    floors: [{ id: floor, buildingId: building, name: 'Ground', level: 0, plan: { image: 'data:image/png;base64,iVBORw0KGgo=', corners: [[78.7,10.904], [78.704,10.904], [78.704,10.9], [78.7,10.9]] } }, { id: upperFloor, buildingId: building, name: 'First floor', level: 1, blockedVerticals: [stairId], outline: { type: 'Polygon', coordinates: [[[78.7,10.9],[78.701,10.9],[78.701,10.901],[78.7,10.9]]] } }, { id: secondFloor, buildingId: secondBuilding, name: 'Other ground', level: 0 }],
     points: [
       { id: entranceOutside, buildingId: building, floorId: null, name: 'Entrance outside', kind: 'building-entrance', entranceRole: 'main', coordinates: [78.7002, 10.9002] },
       { id: entranceInside, buildingId: building, floorId: floor, name: 'Entrance inside', kind: 'building-entrance', coordinates: [78.7002, 10.9002] },
       { id: door, buildingId: building, floorId: floor, name: 'Room door', kind: 'room-door', roomId, coordinates: [78.7003, 10.9003] },
-      { id: randomUUID(), buildingId: building, floorId: floor, name: 'Divided stairs', kind: 'stairs', stairDesign: { flights: 3 }, coordinates: [78.7004, 10.9004] },
+      { id: stairId, buildingId: building, floorId: floor, name: 'Divided stairs', kind: 'stairs', stairDesign: { flights: 3 }, coordinates: [78.7004, 10.9004] },
       { id: randomUUID(), buildingId: null, floorId: null, name: 'Side gate', kind: 'campus-gate', entranceRole: 'side', coordinates: [78.7,10.9] },
     ],
     edges: [{ id: edge, from: entranceOutside, to: entranceInside, accessible: true }],
-    roads: [{ id: randomUUID(), name: 'Main road', sourceId: 'provider-road:1', coordinates: [[78.7,10.9],[78.701,10.9],[78.701,10.901]] }],
+    roads: [{ id: randomUUID(), name: 'Main road', sourceId: 'provider-road:1', vehicleAllowed:true, coordinates: [[78.7,10.9],[78.701,10.9],[78.701,10.901]] }],
     areas: [{ id: randomUUID(), name: 'Parking', kind: 'parking', buildingId: building, coordinates: [[78.69,10.89],[78.695,10.89],[78.695,10.895]] }],
     vegetation: [{ type: 'Feature', properties: { kind: 'green', subtype: 'grass' }, geometry: { type: 'Polygon', coordinates: [[[78.69,10.89],[78.695,10.89],[78.695,10.895],[78.69,10.89]]] } }],
     elements: [
@@ -64,6 +64,7 @@ test('empty database, protected save, reload, and API restart', async () => {
       { id: randomUUID(), buildingId: secondBuilding, floorId: secondFloor, name: 'Other room', kind: 'room', coordinates: [[78.7101,10.9001], [78.7104,10.9001], [78.7104,10.9004]] },
     ],
   };
+  data.floors[1].elevation = 4.2;
   let child, createdCampus, importedCampus;
   try {
     const clipped = await clipRoadSegments(pool, [{ sourceId: 'test-road', name: 'Road', geometry: { type: 'LineString', coordinates: [[78.68, 10.9], [78.72, 10.9]] } }], data.boundary);
@@ -79,6 +80,7 @@ test('empty database, protected save, reload, and API restart', async () => {
     data.buildings[0].skin = 'glass';
     data.buildings[0].color = '#527fa1';
     data.buildings[0].skinPattern = 'brick';
+    data.buildings[0].faceSkins = [{ face:`${data.buildings[0].sections[0].id}:0:0:0`, source:'Poly Haven: brick_4', image:'data:image/jpeg;base64,/9j/2Q==' }];
     data.buildings[0].model = { data: `data:model/gltf-binary;base64,${testGlb().toString('base64')}`, rotation: 45 };
     data.objects = [{ id:randomUUID(), name:'Tree', preset:'tree', coordinates:[78.7,10.9], width:4, depth:4, height:6, rotation:30, model:`data:model/gltf-binary;base64,${testGlb().toString('base64')}` }];
     const polygon = coordinates => ({ type: 'Polygon', coordinates: [coordinates] });
@@ -103,6 +105,12 @@ test('empty database, protected save, reload, and API restart', async () => {
     const staleFloor = structuredClone(data); delete staleFloor.floors[1].outline;
     const stale = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: staleFloor }) });
     assert.equal(stale.status, 409); assert.match((await stale.json()).error, /floor layouts/i);
+    const staleVertical = structuredClone(data); delete staleVertical.floors[1].blockedVerticals;
+    const staleVerticalSave = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: staleVertical }) });
+    assert.equal(staleVerticalSave.status, 409); assert.match((await staleVerticalSave.json()).error, /hidden stairs and lifts/i);
+    const staleElevation = structuredClone(data); delete staleElevation.floors[1].elevation;
+    const staleElevationSave = await fetch(url, { method:'PUT', headers:{ 'Content-Type':'application/json', 'X-Admin-Token':token }, body:JSON.stringify({ revision:1, data:staleElevation }) });
+    assert.equal(staleElevationSave.status,409); assert.match((await staleElevationSave.json()).error,/floor elevations/i);
     const staleInterior = structuredClone(data); delete staleInterior.elements[0].interior;
     const staleRoom = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: staleInterior }) });
     assert.equal(staleRoom.status, 409); assert.match((await staleRoom.json()).error, /room interiors/i);
@@ -112,9 +120,15 @@ test('empty database, protected save, reload, and API restart', async () => {
     const staleObjects = structuredClone(data); delete staleObjects.objects;
     const staleObjectSave = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: staleObjects }) });
     assert.equal(staleObjectSave.status, 409); assert.match((await staleObjectSave.json()).error, /3D objects/i);
+    const staleRoads = structuredClone(data); delete staleRoads.roads[0].vehicleAllowed;
+    const staleRoadSave = await fetch(url,{method:'PUT',headers:{'Content-Type':'application/json','X-Admin-Token':token},body:JSON.stringify({revision:1,data:staleRoads})});
+    assert.equal(staleRoadSave.status,409); assert.match((await staleRoadSave.json()).error,/vehicle road settings/i);
     const stalePattern = structuredClone(data); delete stalePattern.buildings[0].skinPattern;
     const stalePatternSave = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: stalePattern }) });
     assert.equal(stalePatternSave.status, 409); assert.match((await stalePatternSave.json()).error, /building materials/i);
+    const staleFaces = structuredClone(data); delete staleFaces.buildings[0].faceSkins;
+    const staleFaceSave = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: staleFaces }) });
+    assert.equal(staleFaceSave.status, 409); assert.match((await staleFaceSave.json()).error, /face skins/i);
     const staleModel = structuredClone(data); delete staleModel.buildings[0].model;
     const staleModelSave = await fetch(url, { method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Admin-Token': token }, body: JSON.stringify({ revision: 1, data: staleModel }) });
     assert.equal(staleModelSave.status, 409); assert.match((await staleModelSave.json()).error, /building models/i);
@@ -139,13 +153,16 @@ test('empty database, protected save, reload, and API restart', async () => {
     assert.equal(restored.objects[0].name, 'Tree'); assert.notEqual(restored.objects[0].id, data.objects[0].id); assert.equal(restored.objects[0].model, data.objects[0].model);
     const restoredBuilding = restored.buildings.find(b => b.name === 'Test building');
     assert.notEqual(restoredBuilding.id, building); assert.deepEqual(restoredBuilding.model, data.buildings[0].model);
+    assert.equal(restoredBuilding.faceSkins[0].face, `${restoredBuilding.sections.find(s => s.name === 'Front').id}:0:0:0`);
     const restoredFloor = restored.floors.find(f => f.name === 'Ground'); assert.equal(restoredFloor.buildingId, restoredBuilding.id); assert.deepEqual(restoredFloor.plan, data.floors[0].plan);
     const restoredRoom = restored.elements.find(e => e.name === 'Mechanical Lab'); assert.equal(restoredRoom.floorId, restoredFloor.id); assert.equal(restoredRoom.interior.length, 3);
     const restoredDoor = restored.points.find(p => p.name === 'Room door'); assert.equal(restoredDoor.roomId, restoredRoom.id);
     assert.deepEqual(restored.points.find(p => p.name === 'Divided stairs').stairDesign, { flights: 3 });
+    assert.deepEqual(restored.floors.find(f => f.name === 'First floor').blockedVerticals, [restored.points.find(p => p.name === 'Divided stairs').id]);
+    assert.equal(restored.floors.find(f => f.name === 'First floor').elevation,4.2);
     const restoredOutside = restored.points.find(p => p.name === 'Entrance outside'), restoredInside = restored.points.find(p => p.name === 'Entrance inside');
     assert.ok(restored.edges.some(e => e.from === restoredOutside.id && e.to === restoredInside.id));
-    assert.equal(restored.roads.length, data.roads.length); assert.equal(restored.areas[0].buildingId, restoredBuilding.id);
+    assert.equal(restored.roads.length, data.roads.length); assert.equal(restored.roads[0].vehicleAllowed,true); assert.equal(restored.areas[0].buildingId, restoredBuilding.id);
     for (const key of ['buildings', 'floors', 'points', 'edges', 'elements', 'roads']) {
       const byId = list => [...list].sort((a, b) => a.id.localeCompare(b.id));
       assert.deepEqual(byId(reloaded.data[key]), byId(data[key]));

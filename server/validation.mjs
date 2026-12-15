@@ -40,6 +40,7 @@ export function validateCampus(data) {
     if (b.skin != null && !['glass', 'brick', 'concrete', 'sand'].includes(b.skin)) throw new Error('Invalid building appearance.');
     if (b.color != null && (typeof b.color !== 'string' || !/^#[0-9a-f]{6}$/i.test(b.color))) throw new Error('Invalid building color.');
     if (b.skinPattern != null && !['brick','windows','concrete'].includes(b.skinPattern)) throw new Error('Invalid building material.');
+    if (b.faceSkins !== undefined && (!Array.isArray(b.faceSkins) || b.faceSkins.length > 200 || new Set(b.faceSkins.map(s => s?.face)).size !== b.faceSkins.length || b.faceSkins.some(s => !s || typeof s.face !== 'string' || !/^(outline|[0-9a-f-]{36}):\d+:\d+:\d+$/i.test(s.face) || typeof s.source !== 'string' || s.source.length > 200 || typeof s.image !== 'string' || s.image.length > 200000 || !/^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$/.test(s.image)))) throw new Error('Invalid building face skin.');
     if (b.sections !== undefined && (!Array.isArray(b.sections) || b.sections.length > 100)) throw new Error('Invalid building sections.');
     for (const section of b.sections || []) {
       if (!section || !uuid.test(section.id) || all.has(section.id) || !name(section.name) || !Number.isFinite(section.height) || section.height <= 0 || section.height > 500 || (section.floorCount != null && (!Number.isInteger(section.floorCount) || section.floorCount < 1 || section.floorCount > 200)) || !validGeometry(section.geometry)) throw new Error('Invalid building section.');
@@ -47,6 +48,8 @@ export function validateCampus(data) {
     }
   }
   for (const f of data.floors) if (!name(f.name) || !buildings.has(f.buildingId) || !Number.isInteger(f.level) || (f.outline != null && !validGeometry(f.outline)) || (f.plan != null && (typeof f.plan.image !== 'string' || f.plan.image.length > 1400000 || !/^data:image\/(png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}$/.test(f.plan.image) || !validCorners(f.plan.corners)))) throw new Error('Invalid floor or floor-plan reference.');
+  for (const f of data.floors) if (f.elevation != null && (!Number.isFinite(f.elevation) || f.elevation < -1000 || f.elevation > 1000)) throw new Error('Invalid floor elevation.');
+  for (const f of data.floors) if (f.blockedVerticals !== undefined && (!Array.isArray(f.blockedVerticals) || f.blockedVerticals.length > 1000 || new Set(f.blockedVerticals).size !== f.blockedVerticals.length || f.blockedVerticals.some(id => { const p = points.get(id), lower = p?.floorId && floors.get(p.floorId); return !p || !['stairs','elevator'].includes(p.kind) || p.buildingId !== f.buildingId || !lower || lower.level >= f.level; }))) throw new Error('Invalid hidden stair or lift.');
   for (const element of data.elements || []) {
     if (!name(element.name) || !['room', 'corridor', 'wall'].includes(element.kind) || !floors.has(element.floorId) || floors.get(element.floorId).buildingId !== element.buildingId || !Array.isArray(element.coordinates) || element.coordinates.length < (element.kind === 'room' ? 3 : 2) || !element.coordinates.every(position)) throw new Error('Invalid floor element or floor reference.');
     if (element.interior !== undefined) {
@@ -57,7 +60,7 @@ export function validateCampus(data) {
       }
     }
   }
-  for (const road of data.roads || []) if (!name(road.name) || !Array.isArray(road.coordinates) || road.coordinates.length < 2 || !road.coordinates.every(position) || (road.sourceId !== undefined && (typeof road.sourceId !== 'string' || road.sourceId.length > 250))) throw new Error('Invalid campus road.');
+  for (const road of data.roads || []) if (!name(road.name) || !Array.isArray(road.coordinates) || road.coordinates.length < 2 || !road.coordinates.every(position) || (road.vehicleAllowed !== undefined && typeof road.vehicleAllowed !== 'boolean') || (road.sourceId !== undefined && (typeof road.sourceId !== 'string' || road.sourceId.length > 250))) throw new Error('Invalid campus road.');
   for (const area of data.areas || []) if (!name(area.name) || !['parking', 'garden', 'playground'].includes(area.kind) || !Array.isArray(area.coordinates) || area.coordinates.length < 3 || !area.coordinates.every(position) || (area.buildingId && !buildings.has(area.buildingId))) throw new Error('Invalid campus area.');
   for (const object of data.objects || []) {
     if (!name(object.name) || !position(object.coordinates) || !['width','depth','height'].every(key => Number.isFinite(object[key]) && object[key] >= 0.1 && object[key] <= 100) || !Number.isFinite(object.rotation) || Math.abs(object.rotation) > 180 || typeof object.preset !== 'string' || object.preset.length > 100 || typeof object.model !== 'string' || object.model.length > Math.ceil(MAX_GLB_BYTES / 3) * 4 + 32 || !/^data:model\/gltf-binary;base64,[A-Za-z0-9+/]+={0,2}$/.test(object.model)) throw new Error('Invalid campus 3D object.');

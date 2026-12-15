@@ -1,16 +1,17 @@
 import { lineGraph } from './line-graph';
 import { roomMarkers } from './room-geometry';
 import { destinationLabel } from './room-destinations';
+import { verticalMirrors } from './vertical-mirrors';
 
 export type Position = [number, number];
 export type NodeKind = 'waypoint' | 'campus-gate' | 'building-entrance' | 'room-door' | 'destination' | 'stairs' | 'elevator' | 'ramp';
 export interface BuildingSection { id: string; name: string; geometry: GeoJSON.Polygon | GeoJSON.MultiPolygon; height: number; floorCount: number | null }
-export interface Building { id: string; name: string; footprint: Position[]; geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon; sections?: BuildingSection[]; height: number; floorCount?: number | null; source?: string; sourceDate?: string | null; heightEstimated?: boolean; reviewStatus?: 'draft' | 'verified'; skin?: 'glass' | 'brick' | 'concrete' | 'sand' | null; color?: string | null; skinPattern?: 'brick' | 'windows' | 'concrete' | null; model?: { data: string; rotation: number } | null }
+export interface Building { id: string; name: string; footprint: Position[]; geometry?: GeoJSON.Polygon | GeoJSON.MultiPolygon; sections?: BuildingSection[]; height: number; floorCount?: number | null; source?: string; sourceDate?: string | null; heightEstimated?: boolean; reviewStatus?: 'draft' | 'verified'; skin?: 'glass' | 'brick' | 'concrete' | 'sand' | null; color?: string | null; skinPattern?: 'brick' | 'windows' | 'concrete' | null; faceSkins?: { face:string; image:string; source:string }[]; model?: { data: string; rotation: number } | null }
 export interface CampusObject { id:string; name:string; coordinates:Position; width:number; depth:number; height:number; rotation:number; model:string; preset:string }
-export interface Floor { id: string; buildingId: string; name: string; level: number; outline?: GeoJSON.Polygon | GeoJSON.MultiPolygon | null; plan?: { image: string; corners: [Position, Position, Position, Position] } | null }
+export interface Floor { id: string; buildingId: string; name: string; level: number; elevation?: number | null; outline?: GeoJSON.Polygon | GeoJSON.MultiPolygon | null; plan?: { image: string; corners: [Position, Position, Position, Position] } | null; blockedVerticals?: string[] }
 export interface Point { id: string; name: string; coordinates: Position; floorId: string | null; buildingId: string | null; kind: NodeKind; entranceRole?: 'main' | 'side'; roomId?: string | null; stairDesign?: { flights: number } | null }
 export interface Edge { id: string; from: string; to: string; accessible: boolean }
-export interface CampusRoad { id: string; name: string; coordinates: Position[]; sourceId?: string }
+export interface CampusRoad { id: string; name: string; coordinates: Position[]; sourceId?: string; vehicleAllowed?: boolean }
 export interface CampusArea { id: string; name: string; kind: 'parking' | 'garden' | 'playground'; coordinates: Position[]; buildingId?: string | null }
 export interface RoomInteriorItem { id: string; kind: 'wall' | 'marker' | 'path'; name: string; coordinates: Position[] }
 export interface FloorElement { id: string; buildingId: string; floorId: string; name: string; kind: 'room' | 'corridor' | 'wall'; coordinates: Position[]; interior?: RoomInteriorItem[] }
@@ -74,15 +75,17 @@ function shortestRoute(points: Map<string, Point>, edges: Edge[], start: string,
   return result;
 }
 const edgeKey = (a: string, b: string) => JSON.stringify([a,b].sort());
-export function findRoute(data: Campus, start: string, end: string, accessibleOnly = false): Point[] | null {
-  const derived = lineGraph(data);
-  return shortestRoute(new Map([...data.points, ...derived.points].map(p => [p.id, p])), [...data.edges, ...derived.edges], start, end, accessibleOnly);
+export function findRoute(data: Campus, start: string, end: string, accessibleOnly = false, mode: 'walk' | 'car' = 'walk'): Point[] | null {
+  const graphData = mode === 'car' ? { ...data, roads:(data.roads || []).filter(r => r.vehicleAllowed), points:data.points.filter(p => !p.floorId), floors:[], elements:[], edges:[] } : data;
+  const derived = lineGraph(graphData, mode === 'car');
+  return shortestRoute(new Map([...graphData.points, ...derived.points].map(p => [p.id, p])), [...graphData.edges, ...derived.edges], start, end, accessibleOnly);
 }
 
 /** Find distinct alternatives through stops, sorted by walking distance. */
-export function findRouteOptions(data: Campus, stops: string[], accessibleOnly = false): Point[][] {
+export function findRouteOptions(data: Campus, stops: string[], accessibleOnly = false, mode: 'walk' | 'car' = 'walk'): Point[][] {
   if (stops.length < 2 || stops.some((point, i) => i > 0 && point === stops[i - 1])) return [];
-  const derived = lineGraph(data), points = new Map([...data.points, ...derived.points].map(p => [p.id, p])), edges = [...data.edges, ...derived.edges];
+  const graphData = mode === 'car' ? { ...data, roads:(data.roads || []).filter(r => r.vehicleAllowed), points:data.points.filter(p => !p.floorId), floors:[], elements:[], edges:[] } : data;
+  const derived = lineGraph(graphData, mode === 'car'), points = new Map([...graphData.points, ...derived.points].map(p => [p.id, p])), edges = [...graphData.edges, ...derived.edges];
   const choices = stops.map(value => {
     if (!value.startsWith('area:')) return [value];
     const area = data.areas?.find(item => item.id === value.slice(5));
@@ -117,7 +120,7 @@ export function findRouteOptions(data: Campus, stops: string[], accessibleOnly =
 /** Combine named outdoor area waypoints without merging other identically named places. */
 export function routeChoices(data: Campus): { id: string; label: string }[] {
   const areas = data.areas || [], areaIds = new Set<string>();
-  const options = [...data.points, ...roomMarkers(data.elements || [])].flatMap(point => {
+  const options = [...data.points, ...verticalMirrors(data).points, ...roomMarkers(data.elements || [])].flatMap(point => {
     const area = point.kind === 'waypoint' && !point.floorId ? areas.find(a => a.name.trim().toLocaleLowerCase() === point.name.trim().toLocaleLowerCase()) : undefined;
     if (area) { if (areaIds.has(area.id)) return []; areaIds.add(area.id); return [{ id:`area:${area.id}`, label:area.name }]; }
     return [{ id:point.id, label:destinationLabel(data, point) }];
@@ -127,7 +130,7 @@ export function routeChoices(data: Campus): { id: string; label: string }[] {
 
 /** Explain common route failures without inventing connections. */
 export function routeFailureMessage(data: Campus, start: string, end: string, accessibleOnly = false): string {
-  const available = [...data.points, ...roomMarkers(data.elements || [])];
+  const available = [...data.points, ...verticalMirrors(data).points, ...roomMarkers(data.elements || [])];
   const startPoint = available.find(point => point.id === start);
   const endPoint = available.find(point => point.id === end);
   if (!startPoint || !endPoint) return 'Choose a starting point and destination that still exist on this campus.';

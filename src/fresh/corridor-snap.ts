@@ -1,4 +1,5 @@
 import type { Campus, Position } from './model';
+import { verticalMirrors } from './vertical-mirrors';
 
 export interface CorridorSnap { coordinates: Position; name: string; kind: 'corridor' | 'point'; distance: number }
 
@@ -12,7 +13,7 @@ export function corridorSnap(data: Campus, buildingId: string, floorId: string, 
     const metres = Math.hypot((position[0] - coordinates[0]) * sx, (position[1] - coordinates[1]) * sy);
     if (metres <= limit && (!best || metres < best.distance)) best = { coordinates, name, kind, distance: metres };
   };
-  for (const point of data.points) {
+  for (const point of [...data.points, ...verticalMirrors(data).points]) {
     if (point.buildingId === buildingId && point.floorId === floorId && ['building-entrance', 'room-door', 'waypoint', 'stairs', 'elevator', 'ramp'].includes(point.kind)) consider(point.coordinates, point.name, 'point');
   }
   for (const element of data.elements || []) {

@@ -28,7 +28,7 @@ test('saved roads and corridors route through an entrance after an API restart',
   const data: Campus = {
     buildings: [{ id: building, name: 'Block', footprint: [[78,10],[78.001,10],[78.001,10.001]], height: 12 }],
     floors: [{ id: floor, buildingId: building, name: 'Ground', level: 0 }], points,
-    roads: [{ id: road, name: 'Road', coordinates: [points[0].coordinates, [78, 10.00002], points[1].coordinates] }],
+    roads: [{ id: road, name: 'Road', vehicleAllowed:true, coordinates: [points[0].coordinates, [78, 10.00002], points[1].coordinates] }],
     elements: [{ id: corridor, buildingId: building, floorId: floor, name: 'Hall', kind: 'corridor', coordinates: [points[2].coordinates, [78, 10.00002], points[3].coordinates] }, { id: branch, buildingId: building, floorId: floor, name: 'Hall', kind: 'corridor', coordinates: [[78, 10.00001], points[5].coordinates] }, { id: room, buildingId: building, floorId: floor, name:'Lab room', kind:'room', coordinates:[[78.00001,10.00001],[78.00007,10.00001],[78.00007,10.00007],[78.00001,10.00007]], interior:[{ id:roomPath, name:'Room route', kind:'path', coordinates:[[0.1666667,0.8333333],[0.8,0.5]] }, { id:marker, name:'Staff desk', kind:'marker', coordinates:[[0.8,0.5]] }] }],
     edges: [{ id: randomUUID(), from: outdoor, to: indoor, accessible: true }, { id: randomUUID(), from: door, to: destination, accessible: true }],
   };
@@ -42,6 +42,8 @@ test('saved roads and corridors route through an entrance after an API restart',
   expect(route?.some(p => p.floorId === null && p.id.startsWith('line:'))).toBe(true);
   expect(route?.some(p => p.floorId === floor && p.id.startsWith('line:'))).toBe(true);
   expect(findRoute(reloaded.data, indoor, lift)?.map(p => p.id)).toEqual(expect.arrayContaining([indoor, lift]));
+  expect(findRoute(reloaded.data, gate, outdoor, false, 'car')?.map(p => p.id)).toEqual(expect.arrayContaining([gate, outdoor]));
+  expect(findRoute(reloaded.data, gate, destination, false, 'car')).toBeNull();
   expect(findRoute(reloaded.data, gate, `room-marker:${marker}`)?.map(p => p.id)).toEqual(expect.arrayContaining([gate, outdoor, indoor, door, `room-marker:${marker}`]));
   expect(findRoute({ ...reloaded.data, roads: [] }, gate, destination)).toBeNull();
 }, 30000);

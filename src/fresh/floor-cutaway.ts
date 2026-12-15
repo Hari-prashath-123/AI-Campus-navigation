@@ -12,11 +12,15 @@ export function floorCutaway(outline: GeoJSON.Polygon | GeoJSON.MultiPolygon, el
       for (const item of element.interior || []) if (item.kind === 'wall') lines.push(item.coordinates.map(point => roomPosition(element, point)));
     }
   }
+  return lineStrips(lines, .075);
+}
+
+export function lineStrips(lines: Position[][], halfWidth: number): GeoJSON.Feature[] {
   return lines.flatMap(line => line.slice(1).flatMap((b, i) => {
     const a = line[i], lat = (a[1] + b[1]) / 2 * Math.PI / 180;
     const sx = 111195 * Math.cos(lat), sy = 111195, dx = (b[0] - a[0]) * sx, dy = (b[1] - a[1]) * sy, length = Math.hypot(dx,dy);
     if (length < 0.01 || Math.abs(sx) < 1e-6) return [];
-    const ox = -dy / length * .075 / sx, oy = dx / length * .075 / sy;
+    const ox = -dy / length * halfWidth / sx, oy = dx / length * halfWidth / sy;
     const ring = [[a[0]+ox,a[1]+oy],[b[0]+ox,b[1]+oy],[b[0]-ox,b[1]-oy],[a[0]-ox,a[1]-oy],[a[0]+ox,a[1]+oy]];
     return [{ type: 'Feature' as const, properties: {}, geometry: { type: 'Polygon' as const, coordinates: [ring] } }];
   }));

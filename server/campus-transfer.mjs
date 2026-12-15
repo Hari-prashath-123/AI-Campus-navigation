@@ -9,8 +9,8 @@ export function remapCampus(source, makeId = randomUUID) {
   for (const element of source.elements || []) for (const item of element.interior || []) allocate(item);
   const ref = id => id == null ? id : ids.get(id);
   return { ...source,
-    buildings: source.buildings.map(b => ({ ...b, id: ref(b.id), ...(b.sections ? { sections: b.sections.map(s => ({ ...s, id: ref(s.id) })) } : {}) })),
-    floors: source.floors.map(f => ({ ...f, id: ref(f.id), buildingId: ref(f.buildingId) })),
+    buildings: source.buildings.map(b => ({ ...b, id: ref(b.id), ...(b.sections ? { sections: b.sections.map(s => ({ ...s, id: ref(s.id) })) } : {}), ...(b.faceSkins ? { faceSkins:b.faceSkins.map(s => { const [section,...rest]=s.face.split(':'); return { ...s, face:[section === 'outline' ? section : ref(section),...rest].join(':') }; }) } : {}) })),
+    floors: source.floors.map(f => ({ ...f, id: ref(f.id), buildingId: ref(f.buildingId), ...(f.blockedVerticals ? { blockedVerticals:f.blockedVerticals.map(ref) } : {}) })),
     points: source.points.map(p => ({ ...p, id: ref(p.id), buildingId: ref(p.buildingId), floorId: ref(p.floorId), ...(p.roomId ? { roomId: ref(p.roomId) } : {}) })),
     edges: source.edges.map(e => ({ ...e, id: ref(e.id), from: ref(e.from), to: ref(e.to) })),
     ...(source.elements ? { elements: source.elements.map(e => ({ ...e, id: ref(e.id), buildingId: ref(e.buildingId), floorId: ref(e.floorId), ...(e.interior ? { interior: e.interior.map(item => ({ ...item, id: ref(item.id) })) } : {}) })) } : {}),

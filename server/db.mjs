@@ -10,7 +10,7 @@ try {
   const local = parseEnv(readFileSync('.env.local', 'utf8'));
   if (Object.hasOwn(local, 'DATABASE_URL')) process.env.DATABASE_URL = local.DATABASE_URL;
   for (const key of ['WAYFINDER_ADMIN_TOKEN', 'PORT', 'OVERTURE_PYTHON', 'OVERTURE_PYTHONPATH']) {
-    if (Object.hasOwn(local, key) && !Object.hasOwn(process.env, key)) process.env[key] = local[key];
+    if (Object.hasOwn(local, key) && (key === 'OVERTURE_PYTHON' || key === 'OVERTURE_PYTHONPATH' || !Object.hasOwn(process.env, key))) process.env[key] = local[key];
   }
 } catch (error) { if (error.code !== 'ENOENT') throw error; }
 export const databaseUrl = process.env.DATABASE_URL;

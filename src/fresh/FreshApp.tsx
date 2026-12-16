@@ -105,6 +105,7 @@ export function FreshApp() {
   const [candidates, setCandidates] = useState<FootprintCandidate[]>([]);
   const [nearby, setNearby] = useState<FootprintCandidate[]>([]);
   const [nearbyStatus, setNearbyStatus] = useState<'loading' | 'ready' | 'error' | 'zoom'>('loading');
+  const [nearbyError, setNearbyError] = useState('');
   const [selectedNearby, setSelectedNearby] = useState<FootprintCandidate | null>(null);
   const [geometryText, setGeometryText] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
@@ -163,9 +164,9 @@ export function FreshApp() {
     const sequence = ++previewSequence.current;
     setNearbyStatus('loading');
     fetch(`/api/footprint-preview?lon=${encodeURIComponent(center.lng)}&lat=${encodeURIComponent(center.lat)}`)
-      .then(async response => { if (!response.ok) throw new Error('Lookup failed'); return response.json(); })
+      .then(async response => { const result = await response.json(); if (!response.ok) throw new Error(result.error || 'Building preview unavailable.'); return result; })
       .then(result => { if (sequence === previewSequence.current) { setNearby(result.candidates); setNearbyStatus('ready'); } })
-      .catch(() => { if (sequence === previewSequence.current) { setNearby([]); setNearbyStatus('error'); } });
+      .catch(error => { if (sequence === previewSequence.current) { setNearby([]); setNearbyError(error instanceof Error ? error.message : 'Building preview unavailable.'); setNearbyStatus('error'); } });
   };
   const building = data.buildings.find(b => b.id === buildingId);
   const faces = useMemo(() => building ? buildingFaces(building) : [], [building]);
@@ -356,10 +357,15 @@ export function FreshApp() {
     // Some OpenFreeMap styles reference a toll-booth icon absent from their
     // sprite. Supply a visible local symbol when MapLibre requests it.
     m.setMissingStyleImageResolver(imageId => {
-      if (imageId !== 'toll_booth' || m.hasImage(imageId)) return;
+      if (!['toll_booth', 'atm', 'office'].includes(imageId) || m.hasImage(imageId)) return;
       const canvas = document.createElement('canvas'); canvas.width = 32; canvas.height = 32;
       const ctx = canvas.getContext('2d'); if (!ctx) return;
       ctx.fillStyle = '#875f42'; ctx.beginPath(); ctx.arc(16, 16, 15, 0, Math.PI * 2); ctx.fill();
+      if (imageId !== 'toll_booth') {
+        ctx.fillStyle = '#fff'; ctx.font = 'bold 10px sans-serif'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+        ctx.fillText(imageId === 'atm' ? 'ATM' : 'OFF', 16, 16);
+        m.addImage(imageId, ctx.getImageData(0, 0, 32, 32)); return;
+      }
       ctx.fillStyle = '#ffffff'; ctx.fillRect(8, 17, 5, 8); ctx.fillRect(20, 17, 4, 8);
       ctx.fillRect(7, 11, 19, 4); ctx.fillRect(11, 8, 10, 3);
       m.addImage(imageId, ctx.getImageData(0, 0, 32, 32), { pixelRatio: 2 });
@@ -1203,7 +1209,7 @@ export function FreshApp() {
       {!admin && <Minimap data={data} floorId={floorId} buildingId={buildingId} route={route} />}
       <div className="fresh-map-caption"><LocateFixed size={15} /> {currentFloor ? `${building?.name} · ${currentFloor.name}` : 'Campus map'} <Crosshair size={14} /></div>
       {floorId && view3d && <div className="fresh-cutaway-note">3D floor view · schematic walls</div>}
-      {!floorId && <div className="fresh-preview-status"><button onClick={() => admin ? setShowEditorNearby(!showEditorNearby) : setShowNearby(!showNearby)}>{visibleNearby ? 'Hide nearby buildings' : 'Show nearby buildings'}</button>{visibleNearby && <> · {nearbyStatus === 'loading' ? 'Loading nearby buildings…' : nearbyStatus === 'ready' ? nearby.length ? 'Nearby buildings · unverified' : 'No footprints found here. Draw a building in the editor.' : nearbyStatus === 'zoom' ? 'Zoom in to see nearby buildings' : <>Nearby buildings unavailable. <button onClick={() => { previewCell.current = ''; if (map.current) requestPreview.current(map.current); }}>Retry</button></>}</>}</div>}
+      {!floorId && <div className="fresh-preview-status"><button onClick={() => admin ? setShowEditorNearby(!showEditorNearby) : setShowNearby(!showNearby)}>{visibleNearby ? 'Hide nearby buildings' : 'Show nearby buildings'}</button>{visibleNearby && <> · {nearbyStatus === 'loading' ? 'Loading nearby buildings…' : nearbyStatus === 'ready' ? nearby.length ? 'Nearby buildings · unverified' : 'No footprints found here. Draw a building in the editor.' : nearbyStatus === 'zoom' ? 'Zoom in to see nearby buildings' : <>{nearbyError || 'Nearby buildings unavailable.'} <button onClick={() => { previewCell.current = ''; if (map.current) requestPreview.current(map.current); }}>Retry</button></>}</>}</div>}
       {(nearby.length > 0 || data.buildings.some(item => item.source?.startsWith('Overture Maps'))) && <div className="fresh-source-credit">Building data: <a href="https://overturemaps.org/" target="_blank" rel="noreferrer">Overture Maps Foundation</a> and <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a></div>}
     </main>
     {roomEditorId && (() => { const room = data.elements?.find(item => item.id === roomEditorId && item.kind === 'room'); return room ? <RoomEditor key={room.id} room={room} doors={data.points.filter(point => point.kind === 'room-door' && roomForDoor(data, point)?.id === room.id)} onCancel={() => setRoomEditorId('')} onApply={interior => { setData(previous => ({ ...previous, elements: (previous.elements || []).map(item => item.id === room.id ? { ...item, interior } : item) })); setDirty(true); setRoomEditorId(''); setError('Room interior updated. Save campus to keep your changes.'); }} /> : null; })()}

@@ -65,8 +65,11 @@ const server = http.createServer(async (req, res) => {
   if (requestUrl.pathname === '/api/footprint-preview' && req.method === 'GET') {
     const lonText = requestUrl.searchParams.get('lon'), latText = requestUrl.searchParams.get('lat');
     if (lonText === null || latText === null || lonText.trim() === '' || latText.trim() === '') return send(res, 400, { error: 'Map location is required.' });
-    try { return send(res, 200, await nearbyFootprints(Number(lonText), Number(latText))); }
-    catch (error) { return send(res, 400, { error: error.message || 'Building preview unavailable.' }); }
+    const longitude = Number(lonText), latitude = Number(latText);
+    try { previewArea(longitude, latitude); }
+    catch (error) { return send(res, 400, { error: error.message || 'Invalid map location.' }); }
+    try { return send(res, 200, await nearbyFootprints(longitude, latitude)); }
+    catch (error) { return send(res, 503, { error: error.message || 'Building preview unavailable.' }); }
   }
   if (requestUrl.pathname === '/api/vegetation-preview' && req.method === 'GET') {
     const lon = requestUrl.searchParams.get('lon'), lat = requestUrl.searchParams.get('lat');
